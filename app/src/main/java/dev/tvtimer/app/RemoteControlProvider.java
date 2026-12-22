@@ -9,31 +9,59 @@ import android.net.Uri;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Base64;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.spec.MGF1ParameterSpec;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.crypto.Cipher;
+import javax.crypto.spec.OAEPParameterSpec;
+import javax.crypto.spec.PSource;
 
 /** A control surface available only to the local ADB shell/root identity. */
 public final class RemoteControlProvider extends ContentProvider {
     public static final String AUTHORITY = "dev.tvtimer.app.parentcontrol";
     public static final Uri URI = Uri.parse("content://" + AUTHORITY);
     private ConfigStore store;
+    private final PinChallenge pinChallenge = new PinChallenge();
 
     @Override public boolean onCreate() { store = new ConfigStore(getContext()); return true; }
 
     @Override public Bundle call(String method, String arg, Bundle extras) {
         int uid = Binder.getCallingUid();
-        if (uid != Process.SHELL_UID && uid != Process.ROOT_UID && uid != Process.myUid())
+        if (!isAuthorized(uid, Process.myUid()))
             return failure("ADB authorization is required");
         if (!store.isConfigured()) return failure("Timer has not been configured on the TV");
         Bundle request = extras == null ? Bundle.EMPTY : extras;
         long now = System.currentTimeMillis();
         String day = DayKey.localDay(now);
         try {
+            if ("pinChallenge".equals(method)) {
+                byte[] key = pinChallenge.issue(SystemClock.elapsedRealtime());
+                Bundle result = new Bundle();
+                result.putBoolean("ok", true);
+                result.putString("pinPublicKey", Base64.encodeToString(key,
+                        Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING));
+                return result;
+            }
+            if ("changePin".equals(method)) {
+                String sealed = request.getString("sealed", "");
+                if (!sealed.matches("[A-Za-z0-9_-]{342}")) return failure("Invalid PIN request");
+                String pin = pinChallenge.consume(Base64.decode(sealed, Base64.URL_SAFE),
+                        SystemClock.elapsedRealtime());
+                if (!store.replacePinFromController(pin)) return failure("PIN could not be saved");
+                Bundle result = new Bundle();
+                result.putBoolean("ok", true);
+                result.putBoolean("pinChanged", true);
+                return result;
+            }
             if ("state".equals(method)) return state(day, true);
             if ("adjust".equals(method)) {
                 int minutes = requiredMinutes(request, false);
@@ -45,12 +73,14 @@ public final class RemoteControlProvider extends ContentProvider {
                 return result;
             }
             if ("setGlobalLimit".equals(method)) {
-                store.setDailyLimitMillis(requiredMinutes(request, true) * 60_000L);
+                if (!store.setDailyLimitMillis(requiredMinutes(request, true) * 60_000L))
+                    return failure("Daily limit could not be saved");
                 return state(day, false);
             }
             if ("setAppLimit".equals(method)) {
-                store.setAppLimitMillis(request.getString("package", "").trim(),
-                        requiredMinutes(request, true) * 60_000L);
+                if (!store.setAppLimitMillis(request.getString("package", "").trim(),
+                        requiredMinutes(request, true) * 60_000L))
+                    return failure("App limit could not be saved");
                 return state(day, false);
             }
             if ("adjustAppBonus".equals(method)) {
@@ -64,11 +94,46 @@ public final class RemoteControlProvider extends ContentProvider {
                 return result;
             }
             if ("removeAppLimit".equals(method)) {
-                store.removeAppLimit(request.getString("package", "").trim());
+                if (!store.removeAppLimit(request.getString("package", "").trim()))
+                    return failure("App limit could not be removed");
                 return state(day, false);
             }
             return failure("Unknown method");
-        } catch (IllegalArgumentException exception) { return failure(exception.getMessage()); }
+        } catch (GeneralSecurityException exception) {
+            return failure("Invalid or expired PIN request");
+        } catch (IllegalArgumentException | IllegalStateException exception) {
+            return failure(exception.getMessage());
+        }
+    }
+
+    static boolean isAuthorized(int uid, int ownUid) {
+        return uid == Process.SHELL_UID || uid == Process.ROOT_UID || uid == ownUid;
+    }
+
+    // Keep the new PIN out of ADB arguments, process listings and interactive shell echoes.
+    static final class PinChallenge {
+        private KeyPair keys;
+        private long expiresAt;
+
+        synchronized byte[] issue(long now) throws GeneralSecurityException {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            keys = generator.generateKeyPair();
+            expiresAt = now + 60_000L;
+            return keys.getPublic().getEncoded();
+        }
+
+        synchronized String consume(byte[] sealed, long now) throws GeneralSecurityException {
+            KeyPair current = keys;
+            keys = null;
+            if (current == null || now >= expiresAt) throw new GeneralSecurityException();
+            Cipher cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+            cipher.init(Cipher.DECRYPT_MODE, current.getPrivate(), new OAEPParameterSpec(
+                    "SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT));
+            String pin = new String(cipher.doFinal(sealed), StandardCharsets.US_ASCII);
+            if (!PinHasher.isValidFormat(pin)) throw new GeneralSecurityException();
+            return pin;
+        }
     }
 
     private int requiredMinutes(Bundle request, boolean positive) {
@@ -119,6 +184,7 @@ public final class RemoteControlProvider extends ContentProvider {
         for (ResolveInfo info : getContext().getPackageManager().queryIntentActivities(intent, 0)) {
             if (info.activityInfo == null) continue;
             String packageName = info.activityInfo.packageName;
+            if (getContext().getPackageName().equals(packageName)) continue;
             CharSequence label = info.loadLabel(getContext().getPackageManager());
             if (!destination.containsKey(packageName))
                 destination.put(packageName, label == null ? packageName : label.toString());

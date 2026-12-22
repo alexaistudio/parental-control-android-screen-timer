@@ -8,6 +8,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.InputFilter;
+import android.view.WindowManager;
 import android.view.View;
 import android.widget.Button;
 import android.widget.ArrayAdapter;
@@ -21,12 +23,15 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class MainActivity extends Activity {
     private final DeviceRegistry devices = new DeviceRegistry();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private final AtomicBoolean remoteBusy = new AtomicBoolean(false);
+    /** Accumulates +/- taps that arrive while a remote operation is in flight, so they are never silently lost. */
+    private final AtomicInteger pendingAdjustDelta = new AtomicInteger(0);
     private final Handler remoteRefreshHandler = new Handler(Looper.getMainLooper());
     private final Runnable remoteRefresh = new Runnable() {
         @Override
@@ -40,6 +45,12 @@ public final class MainActivity extends Activity {
 
     private AdbClient adbClient;
     private AdbDiscovery discovery;
+    private volatile boolean destroyed;
+    private int remoteGeneration;
+    private int scanGeneration;
+    private boolean scanActive;
+    private boolean resumed;
+    private String connectedLabel;
     private LinearLayout deviceList;
     private EditText hostField;
     private EditText pairPortField;
@@ -171,8 +182,9 @@ public final class MainActivity extends Activity {
         });
         findViewById(R.id.buttonApps).setOnClickListener(view -> chooseApp());
         findViewById(R.id.buttonChooseApp).setOnClickListener(view -> chooseApp());
-        findViewById(R.id.buttonChangeTv).setOnClickListener(view -> { setRemoteConnected(false); startScan(); });
+        findViewById(R.id.buttonChangeTv).setOnClickListener(view -> startScan());
         findViewById(R.id.buttonHelp).setOnClickListener(view -> showHelp());
+        findViewById(R.id.buttonChangePin).setOnClickListener(view -> showChangePin());
         findViewById(R.id.buttonInstallation).setOnClickListener(view -> togglePanel(R.id.panelInstallation));
         findViewById(R.id.buttonSaveGlobalLimit).setOnClickListener(view -> changeLimit("global"));
         findViewById(R.id.buttonSaveAppLimit).setOnClickListener(view -> changeLimit("app"));
@@ -181,6 +193,77 @@ public final class MainActivity extends Activity {
         findViewById(R.id.buttonSubtractAppLimit).setOnClickListener(view -> changeLimit("app-subtract"));
     }
 
+    private void postUi(Runnable action) {
+        runOnUiThread(() -> { if (!destroyed) action.run(); });
+    }
+
+    private void postRemoteUi(int generation, Runnable action) {
+        postUi(() -> {
+            if (generation == remoteGeneration && remotePanel.getVisibility() == View.VISIBLE) {
+                action.run();
+            }
+        });
+    }
+
+    private void showChangePin() {
+        if (busy.get() || remoteBusy.get()) { setStatus(R.string.busy); return; }
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(24), dp(8), dp(24), 0);
+        EditText pin = pinField(R.string.new_tv_pin);
+        EditText confirm = pinField(R.string.confirm_tv_pin);
+        fields.addView(pin);
+        fields.addView(confirm);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.change_tv_pin)
+                .setMessage(connectedLabel)
+                .setView(fields).setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.save, null).create();
+        dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.setOnDismissListener(ignored -> { pin.setText(""); confirm.setText(""); });
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String value = pin.getText().toString();
+            if (!value.matches("[0-9]{4,8}")) { pin.setError(getString(R.string.invalid_tv_pin)); return; }
+            if (!value.equals(confirm.getText().toString())) { confirm.setError(getString(R.string.tv_pin_mismatch)); return; }
+            if (busy.get() || !remoteBusy.compareAndSet(false, true)) {
+                confirm.setError(getString(R.string.busy));
+                return;
+            }
+            int generation = remoteGeneration;
+            dialog.dismiss();
+            worker.execute(() -> {
+                try {
+                    adbClient.changePin(value);
+                    postRemoteUi(generation, () -> finishPinChange(R.string.tv_pin_changed));
+                } catch (UnsupportedOperationException unsupported) {
+                    postRemoteUi(generation, () -> finishPinChange(R.string.tv_pin_update_required));
+                } catch (Exception failure) {
+                    postRemoteUi(generation, () -> finishPinChange(R.string.tv_pin_unknown));
+                }
+            });
+        }));
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        pin.requestFocus();
+        dialog.show();
+    }
+
+    private void finishPinChange(int message) {
+        remoteBusy.set(false);
+        setStatus(message);
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
+        flushPendingAdjust();
+    }
+
+    private EditText pinField(int hint) {
+        EditText field = new EditText(this);
+        field.setHint(hint);
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        field.setFilters(new InputFilter[] { new InputFilter.LengthFilter(8) });
+        field.setSaveEnabled(false);
+        if (android.os.Build.VERSION.SDK_INT >= 26) field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        return field;
+    }
     private void showHelp() {
         View panel = findViewById(R.id.panelHelp);
         android.view.ViewGroup parent = (android.view.ViewGroup) panel.getParent();
@@ -233,7 +316,6 @@ public final class MainActivity extends Activity {
             return;
         }
         ControllerLog.info("Discovery/UI", "Network discovery requested by user");
-        adbClient.disconnect();
         setRemoteConnected(false);
         installButton.setEnabled(false);
         devices.clear();
@@ -244,9 +326,12 @@ public final class MainActivity extends Activity {
         if (discovery != null) {
             discovery.stop();
         }
+        final int generation = ++scanGeneration;
+        scanActive = true;
         discovery = new AdbDiscovery(this, new AdbDiscovery.Listener() {
             @Override
             public void onEndpoint(DeviceEndpoint endpoint) {
+                if (destroyed || !scanActive || generation != scanGeneration) return;
                 ControllerLog.result("Discovery/Found",
                         "FOUND target=" + endpoint.host
                                 + " pairingPort=" + endpoint.pairingPort
@@ -262,18 +347,23 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onFinished() {
-                finishScan();
+                if (!destroyed && scanActive && generation == scanGeneration) finishScan();
             }
         });
         discovery.start(10_000);
 
-        worker.execute(() -> LegacyAdbScanner.scan(endpoint -> runOnUiThread(() -> {
-            devices.upsert(endpoint);
-            renderDevices();
-        })));
+        worker.execute(() -> {
+            adbClient.disconnect();
+            LegacyAdbScanner.scan(endpoint -> postUi(() -> {
+                if (!scanActive || generation != scanGeneration) return;
+                devices.upsert(endpoint);
+                renderDevices();
+            }));
+        });
     }
 
     private void finishScan() {
+        scanActive = false;
         scanProgress.setVisibility(View.GONE);
         busy.set(false);
         setControlsEnabled(true);
@@ -327,13 +417,13 @@ public final class MainActivity extends Activity {
         if (discovery != null) {
             discovery.stop();
         }
+        scanActive = false;
+        scanGeneration++;
         hostField.setText(endpoint.host);
-        if (endpoint.pairingPort > 0) {
-            pairPortField.setText(String.valueOf(endpoint.pairingPort));
-        }
-        if (endpoint.connectionPort > 0) {
-            connectPortField.setText(String.valueOf(endpoint.connectionPort));
-        }
+        pairPortField.setText(endpoint.pairingPort > 0
+                ? String.valueOf(endpoint.pairingPort) : "");
+        connectPortField.setText(endpoint.connectionPort > 0
+                ? String.valueOf(endpoint.connectionPort) : "");
         setStatus(getString(R.string.status_selected, endpoint.name));
         busy.set(false);
         setControlsEnabled(true);
@@ -362,14 +452,14 @@ public final class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 adbClient.pair(host, port, code);
-                runOnUiThread(() -> {
+                postUi(() -> {
                     pairCodeField.setText("");
                     endOperation();
                     setStatus(R.string.paired_rescan);
                     startScan();
                 });
             } catch (Exception exception) {
-                runOnUiThread(() -> showError(exception));
+                postUi(() -> showError(exception));
             }
         });
     }
@@ -394,19 +484,21 @@ public final class MainActivity extends Activity {
         if (!beginOperation()) {
             return;
         }
+        setRemoteConnected(false);
         connectPortField.setText(String.valueOf(port));
         setStatus(getString(R.string.status_connecting, host, port));
         worker.execute(() -> {
             try {
                 String label = adbClient.connect(host, port);
-                runOnUiThread(() -> {
+                postUi(() -> {
                     endOperation();
                     installButton.setEnabled(true);
+                    connectedLabel = label;
                     setStatus(getString(R.string.status_connected, label));
                     setRemoteConnected(true);
                 });
             } catch (Exception exception) {
-                runOnUiThread(() -> showError(exception));
+                postUi(() -> showError(exception));
             }
         });
     }
@@ -425,6 +517,7 @@ public final class MainActivity extends Activity {
     }
 
     private void install() {
+        if (remoteBusy.get() || busy.get()) { setStatus(R.string.busy); return; }
         String host = hostField.getText().toString().trim();
         int port = parsePort(connectPortField, 5555);
         if (!adbClient.isConnectedTo(host, port)) {
@@ -456,7 +549,7 @@ public final class MainActivity extends Activity {
                         new AdbClient.ProgressListener() {
                             @Override
                             public void onProgress(int percent) {
-                                runOnUiThread(() -> {
+                                postUi(() -> {
                                     installProgress.setProgress(percent);
                                     setStatus(getString(R.string.status_installing, percent));
                                 });
@@ -464,7 +557,7 @@ public final class MainActivity extends Activity {
 
                             @Override
                             public void onWaitingForPackageManager(int elapsedSeconds) {
-                                runOnUiThread(() -> setStatus(getString(
+                                postUi(() -> setStatus(getString(
                                         R.string.status_waiting_for_package_manager,
                                         elapsedSeconds
                                 )));
@@ -472,12 +565,12 @@ public final class MainActivity extends Activity {
 
                             @Override
                             public void onConfiguring() {
-                                runOnUiThread(() -> setStatus(R.string.status_configuring));
+                                postUi(() -> setStatus(R.string.status_configuring));
                             }
                         });
-                runOnUiThread(() -> showSuccess(result, disableDebug));
+                postUi(() -> showSuccess(result, disableDebug));
             } catch (Exception exception) {
-                runOnUiThread(() -> showError(exception));
+                postUi(() -> showError(exception));
             }
         });
     }
@@ -513,12 +606,23 @@ public final class MainActivity extends Activity {
 
     private void setRemoteConnected(boolean connected) {
         remoteRefreshHandler.removeCallbacks(remoteRefresh);
+        remoteGeneration++;
+        pendingAdjustDelta.set(0);
+        remoteBusy.set(false);
         remotePanel.setVisibility(connected ? View.VISIBLE : View.GONE);
+        ((TextView) findViewById(R.id.textConnection)).setText(connected
+                ? getString(R.string.status_connected, connectedLabel) : getString(R.string.connection_inactive));
+        findViewById(R.id.buttonAdvancedConnection).setVisibility(connected ? View.GONE : View.VISIBLE);
         findViewById(R.id.buttonInstallation).setVisibility(connected ? View.VISIBLE : View.GONE);
         findViewById(R.id.panelInstallation).setVisibility(View.GONE);
         findViewById(R.id.panelDiscovery).setVisibility(connected ? View.GONE : View.VISIBLE);
         if (connected) manualPanel.setVisibility(View.GONE);
         else {
+            connectedLabel = null;
+            remoteCommentField.setText("");
+            globalLimitField.setText("");
+            pairCodeField.setText("");
+            ((Button) findViewById(R.id.buttonChooseApp)).setText(R.string.choose_app);
             selectedApp = null;
             appsAdapter.clear();
             appLimitsPanel.setVisibility(View.GONE);
@@ -528,7 +632,7 @@ public final class MainActivity extends Activity {
             remoteRemainingView.setText(R.string.remote_not_refreshed);
             remoteDetailsView.setText("");
             refreshRemoteState(false);
-            remoteRefreshHandler.postDelayed(remoteRefresh, 5_000L);
+            if (resumed) remoteRefreshHandler.postDelayed(remoteRefresh, 5_000L);
         }
     }
 
@@ -539,49 +643,78 @@ public final class MainActivity extends Activity {
         if (!remoteBusy.compareAndSet(false, true)) {
             return;
         }
+        final int generation = remoteGeneration;
         worker.execute(() -> {
             try {
                 AdbClient.TimerState state = adbClient.readTimerState();
-                runOnUiThread(() -> {
+                postRemoteUi(generation, () -> {
                     remoteBusy.set(false);
                     renderRemoteState(state, true);
+                    flushPendingAdjust();
                 });
             } catch (Exception exception) {
-                runOnUiThread(() -> {
+                postRemoteUi(generation, () -> {
                     remoteBusy.set(false);
                     showRemoteError(exception);
+                    flushPendingAdjust();
                 });
             }
         });
     }
 
     private void adjustRemoteTime(boolean add) {
-        if (remotePanel.getVisibility() != View.VISIBLE || !remoteBusy.compareAndSet(false, true)) {
+        if (busy.get() || remotePanel.getVisibility() != View.VISIBLE) {
             return;
         }
         int minutes = parseRemoteMinutes();
         if (minutes <= 0) {
-            remoteBusy.set(false);
             remoteMinutesField.setError(getString(R.string.invalid_minutes));
             return;
         }
-        int signedMinutes = add ? minutes : -minutes;
+        doAdjustRemoteTime(add ? minutes : -minutes);
+    }
+
+    /**
+     * Sends a signed-minutes adjustment to the TV. If a remote operation is already
+     * in flight the delta is accumulated in {@link #pendingAdjustDelta} and flushed
+     * automatically when the current operation completes, so rapid taps are never
+     * silently lost.
+     */
+    private void doAdjustRemoteTime(int signedMinutes) {
+        if (!remoteBusy.compareAndSet(false, true)) {
+            long total = (long) pendingAdjustDelta.get() + signedMinutes;
+            pendingAdjustDelta.set((int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, total)));
+            return;
+        }
         String comment = remoteCommentField.getText().toString();
+        final int generation = remoteGeneration;
         worker.execute(() -> {
             try {
                 AdbClient.TimerState state = adbClient.adjustTimer(signedMinutes, comment);
-                runOnUiThread(() -> {
+                postRemoteUi(generation, () -> {
                     remoteBusy.set(false);
                     renderRemoteState(state);
                     setStatus(R.string.remote_updated);
+                    flushPendingAdjust();
                 });
             } catch (Exception exception) {
-                runOnUiThread(() -> {
+                postRemoteUi(generation, () -> {
                     remoteBusy.set(false);
                     showRemoteError(exception);
+                    flushPendingAdjust();
                 });
             }
         });
+    }
+
+    /** Sends any accumulated +/- taps that arrived while the previous operation was running. */
+    private void flushPendingAdjust() {
+        int delta = pendingAdjustDelta.getAndSet(0);
+        if (delta != 0 && remotePanel.getVisibility() == View.VISIBLE) {
+            int batch = Math.max(-1440, Math.min(1440, delta));
+            pendingAdjustDelta.addAndGet(delta - batch);
+            doAdjustRemoteTime(batch);
+        }
     }
 
     private int parseRemoteMinutes() {
@@ -599,6 +732,8 @@ public final class MainActivity extends Activity {
     }
 
     private void renderRemoteState(AdbClient.TimerState state, boolean fullState) {
+        ((TextView) findViewById(R.id.textConnection)).setText(
+                getString(R.string.status_connected, connectedLabel));
         remoteRemainingView.setText(getString(R.string.remote_remaining,
                 formatDuration(state.getRemainingMillis())));
         String bonus = (state.getBonusMillis() >= 0L ? "+" : "−")
@@ -644,6 +779,7 @@ public final class MainActivity extends Activity {
             setStatus(R.string.invalid_minutes);
             return;
         }
+        final int generation = remoteGeneration;
         worker.execute(() -> {
             try {
                 AdbClient.TimerState state = "global".equals(action)
@@ -652,9 +788,9 @@ public final class MainActivity extends Activity {
                         : appAdjustment ? adbClient.adjustAppBonus(app.packageName,
                                 "app-add".equals(action) ? minutes : -minutes)
                         : adbClient.removeAppLimit(app.packageName);
-                runOnUiThread(() -> { remoteBusy.set(false); renderRemoteState(state); setStatus(R.string.remote_updated); });
+                postRemoteUi(generation, () -> { remoteBusy.set(false); renderRemoteState(state); setStatus(R.string.remote_updated); flushPendingAdjust(); });
             } catch (Exception exception) {
-                runOnUiThread(() -> { remoteBusy.set(false); showRemoteError(exception); });
+                postRemoteUi(generation, () -> { remoteBusy.set(false); showRemoteError(exception); flushPendingAdjust(); });
             }
         });
     }
@@ -665,6 +801,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showRemoteError(Exception exception) {
+        ((TextView) findViewById(R.id.textConnection)).setText(R.string.connection_unknown);
         ControllerLog.error("Remote/UI", "Remote control request failed", exception);
         String message = exception.getMessage();
         remoteDetailsView.setText(message == null || message.isBlank()
@@ -750,25 +887,33 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         ControllerLog.info("Main/UI", "Main screen destroyed");
+        destroyed = true;
         if (discovery != null) {
             discovery.stop();
         }
-        adbClient.disconnect();
-        remoteRefreshHandler.removeCallbacks(remoteRefresh);
+        scanActive = false;
+        scanGeneration++;
+        pendingAdjustDelta.set(0);
+        remoteRefreshHandler.removeCallbacksAndMessages(null);
         worker.shutdownNow();
+        new Thread(adbClient::disconnect, "adb-disconnect").start();
         super.onDestroy();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
+        remoteRefreshHandler.removeCallbacks(remoteRefresh);
         if (remotePanel != null && remotePanel.getVisibility() == View.VISIBLE) {
+            refreshRemoteState(false);
             remoteRefreshHandler.postDelayed(remoteRefresh, 5_000L);
         }
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
         remoteRefreshHandler.removeCallbacks(remoteRefresh);
         super.onPause();
     }

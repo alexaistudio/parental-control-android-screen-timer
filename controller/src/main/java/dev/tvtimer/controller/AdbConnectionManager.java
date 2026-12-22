@@ -38,24 +38,13 @@ final class AdbConnectionManager extends AbsAdbConnectionManager {
     private static final String PREFS = "adb_host_identity";
     private static final String PRIVATE_KEY = "private_key";
     private static final String CERTIFICATE = "certificate";
-    private static volatile AdbConnectionManager instance;
 
     private final SharedPreferences preferences;
     private PrivateKey privateKey;
     private Certificate certificate;
 
-    static AdbConnectionManager get(Context context) {
-        AdbConnectionManager local = instance;
-        if (local == null) {
-            synchronized (AdbConnectionManager.class) {
-                local = instance;
-                if (local == null) {
-                    local = new AdbConnectionManager(context.getApplicationContext());
-                    instance = local;
-                }
-            }
-        }
-        return local;
+    static synchronized AdbConnectionManager get(Context context) {
+        return new AdbConnectionManager(context.getApplicationContext());
     }
 
     private AdbConnectionManager(Context context) {

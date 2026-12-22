@@ -18,6 +18,7 @@ public final class ConfigStore {
     private static final String KEY_PIN_SALT = "pin_salt";
     private static final String KEY_PIN_HASH = "pin_hash";
     private static final String KEY_PIN_ITERATIONS = "pin_iterations";
+    private static final String KEY_PIN_REVISION = "remote_pin_revision";
     private static final String KEY_DAILY_LIMIT = "daily_limit_ms";
     private static final String KEY_SCOPE = "scope";
     private static final String KEY_SELECTED_PACKAGES = "selected_packages";
@@ -265,36 +266,38 @@ public final class ConfigStore {
         return TotpAuthenticator.verify(code, secret, nowMillis);
     }
 
-    public synchronized boolean consumeEmergencyCode(String code, long nowMillis) {
-        if (!EmergencyCode.isValid(code)
-                || nowMillis < preferences.getLong(KEY_EMERGENCY_BLOCKED_UNTIL, 0L)) {
+    public boolean consumeEmergencyCode(String code, long nowMillis) {
+        synchronized (preferences) {
+            if (!EmergencyCode.isValid(code)
+                    || nowMillis < preferences.getLong(KEY_EMERGENCY_BLOCKED_UNTIL, 0L)) {
+                return false;
+            }
+            boolean verified = PinHasher.verify(
+                    code,
+                    preferences.getString(KEY_EMERGENCY_SALT, null),
+                    preferences.getString(KEY_EMERGENCY_HASH, null),
+                    preferences.getInt(KEY_EMERGENCY_ITERATIONS, PinHasher.CURRENT_ITERATIONS)
+            );
+            if (verified) {
+                return preferences.edit()
+                        .remove(KEY_EMERGENCY_SALT)
+                        .remove(KEY_EMERGENCY_HASH)
+                        .remove(KEY_EMERGENCY_ITERATIONS)
+                        .putInt(KEY_EMERGENCY_FAILURES, 0)
+                        .putLong(KEY_EMERGENCY_BLOCKED_UNTIL, 0L)
+                        .commit();
+            }
+            int failures = preferences.getInt(KEY_EMERGENCY_FAILURES, 0) + 1;
+            SharedPreferences.Editor editor = preferences.edit();
+            if (failures >= 3) {
+                editor.putInt(KEY_EMERGENCY_FAILURES, 0)
+                        .putLong(KEY_EMERGENCY_BLOCKED_UNTIL, nowMillis + EMERGENCY_LOCK_MILLIS);
+            } else {
+                editor.putInt(KEY_EMERGENCY_FAILURES, failures);
+            }
+            editor.commit();
             return false;
         }
-        boolean verified = PinHasher.verify(
-                code,
-                preferences.getString(KEY_EMERGENCY_SALT, null),
-                preferences.getString(KEY_EMERGENCY_HASH, null),
-                preferences.getInt(KEY_EMERGENCY_ITERATIONS, PinHasher.CURRENT_ITERATIONS)
-        );
-        if (verified) {
-            return preferences.edit()
-                    .remove(KEY_EMERGENCY_SALT)
-                    .remove(KEY_EMERGENCY_HASH)
-                    .remove(KEY_EMERGENCY_ITERATIONS)
-                    .putInt(KEY_EMERGENCY_FAILURES, 0)
-                    .putLong(KEY_EMERGENCY_BLOCKED_UNTIL, 0L)
-                    .commit();
-        }
-        int failures = preferences.getInt(KEY_EMERGENCY_FAILURES, 0) + 1;
-        SharedPreferences.Editor editor = preferences.edit();
-        if (failures >= 3) {
-            editor.putInt(KEY_EMERGENCY_FAILURES, 0)
-                    .putLong(KEY_EMERGENCY_BLOCKED_UNTIL, nowMillis + EMERGENCY_LOCK_MILLIS);
-        } else {
-            editor.putInt(KEY_EMERGENCY_FAILURES, failures);
-        }
-        editor.commit();
-        return false;
     }
 
     public boolean replaceEmergencyCode(String emergencyCode) {
@@ -321,25 +324,58 @@ public final class ConfigStore {
                 .commit();
     }
 
-    public synchronized boolean consumeParentSettingsLaunch(long nowMillis) {
-        long allowedUntil = preferences.getLong(KEY_PARENT_SETTINGS_GRANT_UNTIL, 0L);
-        preferences.edit().remove(KEY_PARENT_SETTINGS_GRANT_UNTIL).commit();
-        return nowMillis <= allowedUntil;
+    public boolean consumeParentSettingsLaunch(long nowMillis) {
+        synchronized (preferences) {
+            long allowedUntil = preferences.getLong(KEY_PARENT_SETTINGS_GRANT_UNTIL, 0L);
+            preferences.edit().remove(KEY_PARENT_SETTINGS_GRANT_UNTIL).commit();
+            return nowMillis <= allowedUntil;
+        }
     }
 
     public boolean changePin(String newPin) {
+        return savePin(newPin, false, pinRevision());
+    }
+
+    long pinRevision() {
+        return preferences.getLong(KEY_PIN_REVISION, 0L);
+    }
+
+    interface SettingsWrite {
+        boolean save();
+    }
+
+    boolean saveIfCurrent(long expectedRevision, SettingsWrite write) {
+        synchronized (preferences) {
+            return pinRevision() == expectedRevision && write.save();
+        }
+    }
+
+    boolean replacePinFromController(String newPin) {
+        return savePin(newPin, true, pinRevision());
+    }
+
+    boolean savePin(String newPin, boolean remote, long expectedRevision) {
         PinHasher.Record pinRecord = PinHasher.create(newPin);
-        return preferences.edit()
-                .putString(KEY_PIN_SALT, pinRecord.getSaltHex())
-                .putString(KEY_PIN_HASH, pinRecord.getHashHex())
-                .putInt(KEY_PIN_ITERATIONS, pinRecord.getIterations())
-                .commit();
+        synchronized (preferences) {
+            if (pinRevision() != expectedRevision) return false;
+            SharedPreferences.Editor editor = preferences.edit()
+                    .putString(KEY_PIN_SALT, pinRecord.getSaltHex())
+                    .putString(KEY_PIN_HASH, pinRecord.getHashHex())
+                    .putInt(KEY_PIN_ITERATIONS, pinRecord.getIterations());
+            if (remote) {
+                editor.putLong(KEY_PIN_REVISION, expectedRevision + 1L)
+                        .remove(KEY_PARENT_SETTINGS_GRANT_UNTIL)
+                        .remove(KEY_MAINTENANCE_UNTIL);
+            }
+            return editor.commit();
+        }
     }
 
     public boolean verifyPin(String pin) {
         if (!isConfigured()) {
             return false;
         }
+        long revision = pinRevision();
         int iterations = preferences.getInt(
                 KEY_PIN_ITERATIONS,
                 PinHasher.LEGACY_ITERATIONS
@@ -351,57 +387,56 @@ public final class ConfigStore {
                 iterations
         );
         if (verified && iterations != PinHasher.CURRENT_ITERATIONS) {
-            PinHasher.Record upgraded = PinHasher.create(pin);
-            preferences.edit()
-                    .putString(KEY_PIN_SALT, upgraded.getSaltHex())
-                    .putString(KEY_PIN_HASH, upgraded.getHashHex())
-                    .putInt(KEY_PIN_ITERATIONS, upgraded.getIterations())
-                    .commit();
+            savePin(pin, false, revision);
         }
-        return verified;
+        return verified && revision == pinRevision();
     }
 
-    public synchronized DayState getDayState(String dayKey) {
-        ensureDay(dayKey);
-        return new DayState(
-                preferences.getLong(KEY_USAGE_MILLIS, 0L),
-                preferences.getLong(KEY_BONUS_MILLIS, 0L),
-                decodeLongMap(preferences.getString(KEY_APP_USAGE, "")),
-                decodeSignedLongMap(preferences.getString(KEY_APP_BONUSES, ""))
-        );
+    public DayState getDayState(String dayKey) {
+        synchronized (preferences) {
+            ensureDay(dayKey);
+            return new DayState(
+                    preferences.getLong(KEY_USAGE_MILLIS, 0L),
+                    preferences.getLong(KEY_BONUS_MILLIS, 0L),
+                    decodeLongMap(preferences.getString(KEY_APP_USAGE, "")),
+                    decodeSignedLongMap(preferences.getString(KEY_APP_BONUSES, ""))
+            );
+        }
     }
 
-    public synchronized boolean addUsage(String dayKey, long deltaMillis) {
+    public boolean addUsage(String dayKey, long deltaMillis) {
         return addUsage(dayKey, deltaMillis, Collections.emptyMap());
     }
 
-    public synchronized boolean addUsage(
+    public boolean addUsage(
             String dayKey,
             long globalDeltaMillis,
             Map<String, Long> appDeltasMillis
     ) {
-        ensureDay(dayKey);
-        long current = preferences.getLong(KEY_USAGE_MILLIS, 0L);
-        long safeDelta = Math.max(0L, globalDeltaMillis);
-        long updated = current > Long.MAX_VALUE - safeDelta ? Long.MAX_VALUE : current + safeDelta;
-        Map<String, Long> appUsage = decodeLongMap(preferences.getString(KEY_APP_USAGE, ""));
-        if (appDeltasMillis != null) {
-            for (Map.Entry<String, Long> entry : appDeltasMillis.entrySet()) {
-                String packageName = entry.getKey();
-                long delta = entry.getValue() == null ? 0L : Math.max(0L, entry.getValue());
-                if (!isValidPackageName(packageName) || delta == 0L) {
-                    continue;
+        synchronized (preferences) {
+            ensureDay(dayKey);
+            long current = preferences.getLong(KEY_USAGE_MILLIS, 0L);
+            long safeDelta = Math.max(0L, globalDeltaMillis);
+            long updated = current > Long.MAX_VALUE - safeDelta ? Long.MAX_VALUE : current + safeDelta;
+            Map<String, Long> appUsage = decodeLongMap(preferences.getString(KEY_APP_USAGE, ""));
+            if (appDeltasMillis != null) {
+                for (Map.Entry<String, Long> entry : appDeltasMillis.entrySet()) {
+                    String packageName = entry.getKey();
+                    long delta = entry.getValue() == null ? 0L : Math.max(0L, entry.getValue());
+                    if (!isValidPackageName(packageName) || delta == 0L) {
+                        continue;
+                    }
+                    Long prior = appUsage.get(packageName);
+                    long previous = prior == null ? 0L : prior;
+                    appUsage.put(packageName,
+                            previous > Long.MAX_VALUE - delta ? Long.MAX_VALUE : previous + delta);
                 }
-                Long prior = appUsage.get(packageName);
-                long previous = prior == null ? 0L : prior;
-                appUsage.put(packageName,
-                        previous > Long.MAX_VALUE - delta ? Long.MAX_VALUE : previous + delta);
             }
+            return preferences.edit()
+                    .putLong(KEY_USAGE_MILLIS, updated)
+                    .putString(KEY_APP_USAGE, encodeLongMap(appUsage))
+                    .commit();
         }
-        return preferences.edit()
-                .putLong(KEY_USAGE_MILLIS, updated)
-                .putString(KEY_APP_USAGE, encodeLongMap(appUsage))
-                .commit();
     }
 
     public Map<String, Long> getAppLimitsMillis() {
@@ -414,34 +449,47 @@ public final class ConfigStore {
                 || limitMillis > 24L * 60L * 60L * 1_000L) {
             throw new IllegalArgumentException("Invalid application limit");
         }
-        Map<String, Long> limits = getAppLimitsMillis();
-        limits.put(packageName, limitMillis);
-        return preferences.edit().putString(KEY_APP_LIMITS, encodeLongMap(limits)).commit();
+        return updateAppLimits(Collections.singletonMap(packageName, limitMillis));
     }
 
     public boolean removeAppLimit(String packageName) {
-        Map<String, Long> limits = getAppLimitsMillis();
-        if (!limits.containsKey(packageName)) {
-            return true;
+        return updateAppLimits(Collections.singletonMap(packageName, null));
+    }
+
+    boolean updateAppLimits(Map<String, Long> changes) {
+        if (changes.isEmpty()) return true;
+        synchronized (preferences) {
+            Map<String, Long> limits = getAppLimitsMillis();
+            for (Map.Entry<String, Long> change : changes.entrySet()) {
+                String name = change.getKey();
+                Long limit = change.getValue();
+                if (!isValidPackageName(name) || (limit != null
+                        && (limit < 60_000L || limit > 86_400_000L))) {
+                    throw new IllegalArgumentException("Invalid application limit");
+                }
+                if (limit == null) limits.remove(name);
+                else limits.put(name, limit);
+            }
+            return preferences.edit().putString(KEY_APP_LIMITS, encodeLongMap(limits)).commit();
         }
-        limits.remove(packageName);
-        return preferences.edit().putString(KEY_APP_LIMITS, encodeLongMap(limits)).commit();
     }
 
     /** Сбрасывает дневной бонус/штраф конкретного приложения (на текущий день). */
     public boolean resetAppBonus(String dayKey, String packageName) {
-        if (!isValidPackageName(packageName)) {
-            throw new IllegalArgumentException("Invalid application package");
+        synchronized (preferences) {
+            if (!isValidPackageName(packageName)) {
+                throw new IllegalArgumentException("Invalid application package");
+            }
+            ensureDay(dayKey);
+            Map<String, Long> bonuses = decodeSignedLongMap(preferences.getString(KEY_APP_BONUSES, ""));
+            if (bonuses.containsKey(packageName)) {
+                bonuses.remove(packageName);
+                return preferences.edit()
+                        .putString(KEY_APP_BONUSES, encodeSignedLongMap(bonuses))
+                        .commit();
+            }
+            return true;
         }
-        ensureDay(dayKey);
-        Map<String, Long> bonuses = decodeSignedLongMap(preferences.getString(KEY_APP_BONUSES, ""));
-        if (bonuses.containsKey(packageName)) {
-            bonuses.remove(packageName);
-            return preferences.edit()
-                    .putString(KEY_APP_BONUSES, encodeSignedLongMap(bonuses))
-                    .commit();
-        }
-        return true;
     }
 
     public boolean setDailyLimitMillis(long limitMillis) {
@@ -451,75 +499,94 @@ public final class ConfigStore {
         return preferences.edit().putLong(KEY_DAILY_LIMIT, limitMillis).commit();
     }
 
-    public synchronized boolean addBonus(String dayKey, long bonusMillis) {
-        ensureDay(dayKey);
-        long current = preferences.getLong(KEY_BONUS_MILLIS, 0L);
-        long safeBonus = Math.max(0L, bonusMillis);
-        long updated = current > Long.MAX_VALUE - safeBonus ? Long.MAX_VALUE : current + safeBonus;
-        preferences.edit().putLong(KEY_BONUS_MILLIS, updated).apply();
-        return true;
+    public boolean addBonus(String dayKey, long bonusMillis) {
+        return addExtension(dayKey, null, bonusMillis);
     }
 
-    public synchronized RemoteAdjustment applyRemoteAdjustment(
+    boolean addExtension(String dayKey, String limitedPackage, long bonusMillis) {
+        synchronized (preferences) {
+            ensureDay(dayKey);
+            if (limitedPackage != null) {
+                if (!getAppLimitsMillis().containsKey(limitedPackage)) return false;
+                Map<String, Long> bonuses = decodeSignedLongMap(preferences.getString(KEY_APP_BONUSES, ""));
+                Long current = bonuses.get(limitedPackage);
+                bonuses.put(limitedPackage, addPositive(current == null ? 0L : current, bonusMillis));
+                return preferences.edit().putString(KEY_APP_BONUSES, encodeSignedLongMap(bonuses)).commit();
+            }
+            long current = preferences.getLong(KEY_BONUS_MILLIS, 0L);
+            return preferences.edit().putLong(KEY_BONUS_MILLIS, addPositive(current, bonusMillis)).commit();
+        }
+    }
+
+    private static long addPositive(long current, long bonusMillis) {
+        long safeBonus = Math.max(0L, bonusMillis);
+        return current > Long.MAX_VALUE - safeBonus ? Long.MAX_VALUE : current + safeBonus;
+    }
+
+    public RemoteAdjustment applyRemoteAdjustment(
             String dayKey,
             int minutes,
             String comment,
             long nowMillis
     ) {
-        if (minutes == 0 || Math.abs((long) minutes) > 1_440L) {
-            throw new IllegalArgumentException("Adjustment must be between -1440 and 1440 minutes");
+        synchronized (preferences) {
+            if (minutes == 0 || Math.abs((long) minutes) > 1_440L) {
+                throw new IllegalArgumentException("Adjustment must be between -1440 and 1440 minutes");
+            }
+            ensureDay(dayKey);
+            long delta = minutes * 60_000L;
+            long current = preferences.getLong(KEY_BONUS_MILLIS, 0L);
+            long updated;
+            try {
+                updated = Math.addExact(current, delta);
+            } catch (ArithmeticException exception) {
+                updated = delta > 0L ? Long.MAX_VALUE : Long.MIN_VALUE + 1L;
+            }
+            long id = preferences.getLong(KEY_REMOTE_NOTICE_ID, 0L) + 1L;
+            String safeComment = comment == null ? "" : comment.trim();
+            if (safeComment.length() > 120) {
+                safeComment = safeComment.substring(0, 120);
+            }
+            long until = nowMillis + 5_000L;
+            if (!preferences.edit()
+                    .putLong(KEY_BONUS_MILLIS, updated)
+                    .putLong(KEY_REMOTE_NOTICE_ID, id)
+                    .putInt(KEY_REMOTE_NOTICE_MINUTES, minutes)
+                    .putString(KEY_REMOTE_NOTICE_COMMENT, safeComment)
+                    .putLong(KEY_REMOTE_NOTICE_UNTIL, until)
+                    .commit()) {
+                throw new IllegalStateException("Unable to save remote adjustment");
+            }
+            return new RemoteAdjustment(id, minutes, safeComment, until);
         }
-        ensureDay(dayKey);
-        long delta = minutes * 60_000L;
-        long current = preferences.getLong(KEY_BONUS_MILLIS, 0L);
-        long updated;
-        try {
-            updated = Math.addExact(current, delta);
-        } catch (ArithmeticException exception) {
-            updated = delta > 0L ? Long.MAX_VALUE : Long.MIN_VALUE + 1L;
-        }
-        long id = preferences.getLong(KEY_REMOTE_NOTICE_ID, 0L) + 1L;
-        String safeComment = comment == null ? "" : comment.trim();
-        if (safeComment.length() > 120) {
-            safeComment = safeComment.substring(0, 120);
-        }
-        long until = nowMillis + 5_000L;
-        if (!preferences.edit()
-                .putLong(KEY_BONUS_MILLIS, updated)
-                .putLong(KEY_REMOTE_NOTICE_ID, id)
-                .putInt(KEY_REMOTE_NOTICE_MINUTES, minutes)
-                .putString(KEY_REMOTE_NOTICE_COMMENT, safeComment)
-                .putLong(KEY_REMOTE_NOTICE_UNTIL, until)
-                .commit()) {
-            throw new IllegalStateException("Unable to save remote adjustment");
-        }
-        return new RemoteAdjustment(id, minutes, safeComment, until);
     }
 
-    public synchronized RemoteAdjustment applyRemoteAppAdjustment(
+    public RemoteAdjustment applyRemoteAppAdjustment(
             String dayKey, String packageName, int minutes, String comment, long nowMillis) {
-        if (!isValidPackageName(packageName) || minutes == 0 || Math.abs((long) minutes) > 1_440L) {
-            throw new IllegalArgumentException("Invalid application adjustment");
+        synchronized (preferences) {
+            if (!isValidPackageName(packageName) || minutes == 0 || Math.abs((long) minutes) > 1_440L) {
+                throw new IllegalArgumentException("Invalid application adjustment");
+            }
+            ensureDay(dayKey);
+            Map<String, Long> bonuses = decodeSignedLongMap(preferences.getString(KEY_APP_BONUSES, ""));
+            long current = bonuses.containsKey(packageName) ? bonuses.get(packageName) : 0L;
+            long delta = minutes * 60_000L;
+            long updated;
+            try { updated = Math.addExact(current, delta); }
+            catch (ArithmeticException exception) { updated = delta > 0L ? Long.MAX_VALUE : Long.MIN_VALUE + 1L; }
+            bonuses.put(packageName, updated);
+            long id = preferences.getLong(KEY_REMOTE_NOTICE_ID, 0L) + 1L;
+            String safeComment = comment == null ? "" : comment.trim();
+            if (safeComment.length() > 120) safeComment = safeComment.substring(0, 120);
+            long until = nowMillis + 5_000L;
+            if (!preferences.edit().putString(KEY_APP_BONUSES, encodeSignedLongMap(bonuses))
+                    .putLong(KEY_REMOTE_NOTICE_ID, id).putInt(KEY_REMOTE_NOTICE_MINUTES, minutes)
+                    .putString(KEY_REMOTE_NOTICE_COMMENT, safeComment)
+                    .putLong(KEY_REMOTE_NOTICE_UNTIL, until).commit()) {
+                throw new IllegalStateException("Unable to save application adjustment");
+            }
+            return new RemoteAdjustment(id, minutes, safeComment, until);
         }
-        ensureDay(dayKey);
-        Map<String, Long> bonuses = decodeSignedLongMap(preferences.getString(KEY_APP_BONUSES, ""));
-        long current = bonuses.containsKey(packageName) ? bonuses.get(packageName) : 0L;
-        long delta = minutes * 60_000L;
-        long updated;
-        try { updated = Math.addExact(current, delta); }
-        catch (ArithmeticException exception) { updated = delta > 0L ? Long.MAX_VALUE : Long.MIN_VALUE + 1L; }
-        bonuses.put(packageName, updated);
-        long id = preferences.getLong(KEY_REMOTE_NOTICE_ID, 0L) + 1L;
-        String safeComment = comment == null ? "" : comment.trim();
-        if (safeComment.length() > 120) safeComment = safeComment.substring(0, 120);
-        long until = nowMillis + 5_000L;
-        if (!preferences.edit().putString(KEY_APP_BONUSES, encodeSignedLongMap(bonuses))
-                .putLong(KEY_REMOTE_NOTICE_ID, id).putInt(KEY_REMOTE_NOTICE_MINUTES, minutes)
-                .putString(KEY_REMOTE_NOTICE_COMMENT, safeComment)
-                .putLong(KEY_REMOTE_NOTICE_UNTIL, until).commit()) {
-            throw new IllegalStateException("Unable to save application adjustment");
-        }
-        return new RemoteAdjustment(id, minutes, safeComment, until);
     }
 
     public RemoteAdjustment getRemoteAdjustment(long nowMillis) {
@@ -612,6 +679,7 @@ public final class ConfigStore {
 
     static boolean affectsRuntimeConfiguration(String key) {
         return key == null
+                || isRemotePinChange(key)
                 || KEY_CONFIGURED.equals(key)
                 || KEY_ENFORCEMENT_ENABLED.equals(key)
                 || KEY_DAILY_LIMIT.equals(key)
@@ -637,6 +705,10 @@ public final class ConfigStore {
 
     static boolean isLanguagePreference(String key) {
         return KEY_LANGUAGE.equals(key);
+    }
+
+    static boolean isRemotePinChange(String key) {
+        return KEY_PIN_REVISION.equals(key);
     }
 
     static boolean isParentModeGesturePreference(String key) {

@@ -7,6 +7,17 @@ import static org.junit.Assert.assertTrue;
 
 public final class RemovalProtectionPolicyTest {
     @Test
+    public void avoidsUnrelatedAppNamesAndOrdinaryPermissionPrompts() {
+        assertFalse(RemovalProtectionPolicy.isSensitiveScreen("org.example.security", "app.Main"));
+        assertFalse(RemovalProtectionPolicy.isSensitiveScreen("org.camera", "app.AppInfoActivity"));
+        assertFalse(RemovalProtectionPolicy.isSensitiveScreen("org.settingshelper", "app.Settings"));
+        assertFalse(RemovalProtectionPolicy.isSensitiveScreen("com.google.android.permissioncontroller",
+                "com.android.permissioncontroller.permission.ui.GrantPermissionsActivity"));
+        assertTrue(RemovalProtectionPolicy.isSensitiveScreen("com.miui.securitycenter",
+                "com.miui.applicationlock.AppManagementActivity"));
+    }
+
+    @Test
     public void detectsCommonTvAppManagementAndUninstallScreens() {
         assertTrue(RemovalProtectionPolicy.isSensitiveScreen(
                 "com.android.tv.settings",

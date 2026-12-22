@@ -239,6 +239,7 @@
 
         <service
             android:name=".LimiterAccessibilityService"
+            android:stopWithTask="false"
             android:description="@string/accessibility_service_description"
             android:exported="true"
             android:label="@string/accessibility_service_label"

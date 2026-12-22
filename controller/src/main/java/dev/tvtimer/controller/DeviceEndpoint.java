@@ -23,7 +23,10 @@ final class DeviceEndpoint {
         }
         String mergedName = name.equals(host) ? other.name : name;
         int mergedPairing = other.pairingPort > 0 ? other.pairingPort : pairingPort;
-        int mergedConnection = other.connectionPort > 0 ? other.connectionPort : connectionPort;
+        // A late legacy probe must not replace the advertised Wireless debugging port.
+        int mergedConnection = other.connectionPort > 0
+                && !(other.connectionPort == 5555 && connectionPort > 0)
+                ? other.connectionPort : connectionPort;
         return new DeviceEndpoint(host, mergedName, mergedPairing, mergedConnection);
     }
 

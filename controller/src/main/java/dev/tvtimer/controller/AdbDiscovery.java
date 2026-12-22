@@ -112,6 +112,7 @@ final class AdbDiscovery {
     }
 
     private void enqueue(NsdServiceInfo info, boolean pairing, boolean connection) {
+        if (stopped) return;
         ControllerLog.info("NSD", "Service queued name=" + info.getServiceName()
                 + " type=" + info.getServiceType() + " pairing=" + pairing
                 + " connection=" + connection);
@@ -197,7 +198,7 @@ final class AdbDiscovery {
         final String type;
         final boolean pairing;
         final boolean connection;
-        boolean started;
+        volatile boolean started;
 
         DiscoveryListener(String type, boolean pairing, boolean connection) {
             this.type = type;
@@ -209,6 +210,13 @@ final class AdbDiscovery {
         public void onDiscoveryStarted(String serviceType) {
             started = true;
             ControllerLog.info("NSD", "onDiscoveryStarted type=" + serviceType);
+            if (stopped) {
+                try {
+                    nsdManager.stopServiceDiscovery(this);
+                } catch (RuntimeException exception) {
+                    ControllerLog.warning("NSD", "Late discovery stop failed type=" + type, exception);
+                }
+            }
         }
 
         @Override

@@ -38,14 +38,20 @@ USB Recovery is an additional path, not a universal Android guarantee, because r
 
 ## Installation
 
+**Change the TV PIN from a phone.** Update both apps to 1.6.0, connect to the intended TV and check its address. Tap “Change TV PIN” and enter the new 4–8 digit PIN twice. The old PIN is not required. Authenticator and emergency codes still work.
+
+Any device with authorized ADB access can change the PIN. Use a trusted network, forget unused pairings and turn debugging off when you no longer need the remote.
+
+On Xiaomi, Redmi and POCO, allow autostart, set battery use to Unrestricted and lock the timer in Recents. Check the service status after clearing Recents. If MIUI kills the process and blocks restart, reopen the timer and check Accessibility.
+
 Every release contains two signed files:
 
-- `AndroidScreenTimer-1.5.0.apk` — the blocker for a TV, tablet, or phone;
-- `AndroidScreenTimer-Parent-1.5.0.apk` — the Parent Installer for an Android phone; it already embeds the first APK.
+- `AndroidScreenTimer-1.6.0.apk` — the blocker for a TV, tablet, or phone;
+- `AndroidScreenTimer-Parent-1.6.0.apk` — the Parent Installer for an Android phone; it already embeds the first APK.
 
 ### Option 1 — install from a phone
 
-1. Install `AndroidScreenTimer-Parent-1.5.0.apk` on the parent's phone. Bugjaeger, a computer, and root are not required.
+1. Install `AndroidScreenTimer-Parent-1.6.0.apk` on the parent's phone. Bugjaeger, a computer, and root are not required.
 2. Put the phone and target device on the same normal Wi‑Fi network without client isolation.
 3. On a target **TV / Google TV**, open `Settings → System` or `Device preferences → About`, then press `Build`, `Build number`, or `Android TV OS build` seven times. Go back to `Developer options`.
 4. On a target **phone / tablet**, open `Settings → About phone/tablet → Build number`, press it seven times, then open `System → Developer options`.
@@ -53,7 +59,7 @@ Every release contains two signed files:
 6. Close the code dialog and return to the main `Wireless debugging` screen. Its `IP address & port` line shows a different working **connection port**. Enter it and tap `Connect`.
 7. After the app says `Connected`, tap `INSTALL`. Parent Installer transfers its embedded APK, permits Restricted Settings, adds screen control without removing TalkBack, verifies the actual result, and launches Android Screen Timer.
 8. `Find over Wi-Fi / network` only helps fill the addresses automatically. If the router blocks discovery, manual IP and port entry works without scanning.
-9. Modern wireless debugging is turned off after success by default. Some legacy network-debugging switches must be turned off manually.
+9. If you selected the option to disable wireless debugging, check its status on the device. Disabling debugging disconnects the remote. Some legacy network-debugging switches must be turned off manually.
 
 Do not mix the methods: `USB debugging` does not enable Wi-Fi ADB. If Wireless debugging is absent but the firmware offers legacy `Network debugging` / `ADB over network`, enable it and use the displayed IP/port (often `5555`) only as the connection endpoint; pairing by code is normally unnecessary. If no network debugging exists, use direct installation below.
 
@@ -61,11 +67,11 @@ Do not mix the methods: `USB debugging` does not enable Wi-Fi ADB. If Wireless d
 
 This is a separate USB/local route. A normal phone ↔ TV cable usually cannot work because both ports act as USB hosts. Use a USB flash drive or a computer to which the target really connects as an ADB device.
 
-1. Download `AndroidScreenTimer-1.5.0.apk` from [GitHub Releases](https://github.com/alexaistudio/parental-control-android-screen-timer/releases).
+1. Download `AndroidScreenTimer-1.6.0.apk` from [GitHub Releases](https://github.com/alexaistudio/parental-control-android-screen-timer/releases).
 2. Install it from a USB drive, browser, or through ADB:
 
    ```powershell
-   adb install -r AndroidScreenTimer-1.5.0.apk
+   adb install -r AndroidScreenTimer-1.6.0.apk
    ```
 
 3. Open Android Screen Timer, select `EN`, and scan the first QR code with an authenticator app on a parent's phone.

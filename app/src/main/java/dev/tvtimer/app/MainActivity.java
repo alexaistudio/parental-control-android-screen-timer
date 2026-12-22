@@ -13,6 +13,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -57,6 +58,14 @@ public final class MainActivity extends LocalizedActivity {
     private DevicePolicyManager devicePolicyManager;
     private ScrollView scrollView;
     private LinearLayout content;
+    private LanguageSwitcherView languageSwitcher;
+    private final Runnable serviceRefresh = new Runnable() {
+        @Override public void run() {
+            if (serviceStatus == null || destroyed || !hasWindowFocus()) return;
+            updateServiceStatus();
+            serviceStatus.postDelayed(this, 2_000L);
+        }
+    };
     private boolean adminUnlocked;
     private TextView serviceStatus;
     private TextView deviceAdminStatus;
@@ -97,11 +106,11 @@ public final class MainActivity extends LocalizedActivity {
         }
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(0xff121212);
+        root.setBackgroundColor(0xff101d24);
         SystemBarInsets.apply(root);
         scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
-        scrollView.setBackgroundColor(0xff121212);
+        scrollView.setBackgroundColor(0xff101d24);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         int horizontalPadding = contentHorizontalPadding();
@@ -126,12 +135,21 @@ public final class MainActivity extends LocalizedActivity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (serviceStatus != null) serviceStatus.removeCallbacks(serviceRefresh);
         backgroundExecutor.shutdownNow();
         updateExecutor.shutdownNow();
         if (!updateReady) {
             discardActiveDownload();
         }
         super.onDestroy();
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (serviceStatus != null) {
+            serviceStatus.removeCallbacks(serviceRefresh);
+            if (hasFocus) serviceRefresh.run();
+        }
     }
 
     @Override
@@ -418,6 +436,7 @@ public final class MainActivity extends LocalizedActivity {
         content.addView(title, titleParams);
 
         int generation = screenGeneration;
+        long pinRevision = store.pinRevision();
         final PinPadView[] holder = new PinPadView[1];
         holder[0] = new PinPadView(this, enteredPin -> {
             holder[0].setBusy(true);
@@ -434,6 +453,7 @@ public final class MainActivity extends LocalizedActivity {
                 }
                 boolean result = verified;
                 postToScreen(generation, () -> {
+                    if (pinRevision != store.pinRevision()) return;
                     if (result) {
                         adminUnlocked = true;
                         renderSettings();
@@ -444,28 +464,40 @@ public final class MainActivity extends LocalizedActivity {
             });
         });
         addSection(holder[0]);
+        languageSwitcher.setFocusDownTarget(holder[0].getInitialFocusTarget());
+        holder[0].setFocusUpTarget(languageSwitcher.getSelectedFocusTarget());
         scrollView.post(() -> {
             if (!destroyed && screenGeneration == generation && !adminUnlocked) {
                 content.setMinimumHeight(scrollView.getHeight());
                 content.setGravity(Gravity.CENTER);
                 scrollView.scrollTo(0, 0);
+                holder[0].requestInitialFocus();
             }
         });
     }
 
     private void renderSettings() {
         clearScreen();
+        long pinRevision = store.pinRevision();
         showingDiagnostics = false;
         selectedPackagesDraft = store.getSelectedPackages();
         addTitle(getString(R.string.settings_title));
         serviceStatus = addParagraph("");
         updateServiceStatus();
+        serviceStatus.post(serviceRefresh);
+        LinearLayout menu = content;
+        content = settingsGroup(menu, R.string.service_group,
+                !LimiterAccessibilityService.isRuntimeConnected());
 
         Button accessibility = addButton(getString(R.string.open_accessibility_settings));
         accessibility.setOnClickListener(view -> openAccessibilitySettings());
         addNotice(getString(R.string.accessibility_restricted_hint), 0xffffcc80);
         Button appInfo = addButton(getString(R.string.open_app_info));
         appInfo.setOnClickListener(view -> openAppInfo());
+        if (isXiaomiDevice(Build.MANUFACTURER, Build.BRAND)) {
+            addNotice(getString(R.string.miui_background_hint), 0xffffcc80);
+            addButton(getString(R.string.open_autostart)).setOnClickListener(view -> openAutostart());
+        }
         Button diagnostics = addButton(getString(R.string.show_diagnostic_log));
         diagnostics.setOnClickListener(view -> renderDiagnostics());
 
@@ -486,11 +518,7 @@ public final class MainActivity extends LocalizedActivity {
         addSection(systemSettingsProtection);
         addNotice(getString(R.string.system_settings_protection_notice), 0xffffcc80);
 
-        addSubheading(getString(R.string.phone_code_title));
-        addParagraph(getString(R.string.phone_code_info));
-        Button showQr = addButton(getString(R.string.show_current_qr));
-        showQr.setOnClickListener(view -> renderAuthenticatorQr());
-
+        content = menu;
         String day = DayKey.localDay(System.currentTimeMillis());
         ConfigStore.DayState dayState = store.getDayState(day);
         addParagraph(getString(
@@ -516,6 +544,7 @@ public final class MainActivity extends LocalizedActivity {
                 store.getDailyLimitMillis() / 60_000L
         );
 
+        content = settingsGroup(menu, R.string.reminders_group, false);
         addSubheading(getString(R.string.usage_warning_title));
         int storedWarningInterval = store.getUsageWarningIntervalMinutes();
         CheckBox usageWarning = new CheckBox(this);
@@ -566,6 +595,8 @@ public final class MainActivity extends LocalizedActivity {
                 extensionGroup.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
         addSection(extensionGroup);
 
+        content = settingsGroup(menu, R.string.launcher_title, false);
+        addNotice(getString(R.string.launcher_notice), 0xffffcc80);
         RadioGroup launcherGroup = new RadioGroup(this);
         launcherGroup.setOrientation(LinearLayout.VERTICAL);
         addTaggedRadio(launcherGroup, getString(R.string.launcher_timer), LauncherProfile.DEFAULT, store.getLauncherProfile());
@@ -578,13 +609,9 @@ public final class MainActivity extends LocalizedActivity {
         addTaggedRadio(launcherGroup, getString(R.string.launcher_files), LauncherProfile.FILES, store.getLauncherProfile());
         addTaggedRadio(launcherGroup, getString(R.string.launcher_gallery), LauncherProfile.GALLERY, store.getLauncherProfile());
         addTaggedRadio(launcherGroup, getString(R.string.launcher_help), LauncherProfile.HELP, store.getLauncherProfile());
-        launcherGroup.setVisibility(View.GONE);
-        Button launcherChoice = addButton(getString(R.string.launcher_title));
-        launcherChoice.setOnClickListener(view -> launcherGroup.setVisibility(
-                launcherGroup.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
         addSection(launcherGroup);
 
-
+        content = settingsGroup(menu, R.string.app_limits_title, false);
         RadioGroup scopeGroup = new RadioGroup(this);
         scopeGroup.setOrientation(LinearLayout.VERTICAL);
         RadioButton allApps = addRadio(scopeGroup, getString(R.string.scope_all));
@@ -609,14 +636,13 @@ public final class MainActivity extends LocalizedActivity {
             appSelectionSummary.setVisibility(visible ? View.VISIBLE : View.GONE);
         });
 
-        addSubheading(getString(R.string.app_limits_title));
         Map<String, Long> appLimits = store.getAppLimitsMillis();
         appLimitControls.clear();
         appLimitEnabledChecks.clear();
         LinearLayout applicationLimits = new LinearLayout(this);
         applicationLimits.setOrientation(LinearLayout.VERTICAL);
         applicationLimits.setVisibility(View.GONE);
-        Button applicationChoice = addButton(getString(R.string.choose_apps));
+        Button applicationChoice = addButton(getString(R.string.individual_limits));
         applicationChoice.setOnClickListener(view -> applicationLimits.setVisibility(
                 applicationLimits.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
         addSection(applicationLimits);
@@ -652,6 +678,11 @@ public final class MainActivity extends LocalizedActivity {
             }
         }
 
+        content = settingsGroup(menu, R.string.security_group, false);
+        addSubheading(getString(R.string.phone_code_title));
+        addParagraph(getString(R.string.phone_code_info));
+        Button showQr = addButton(getString(R.string.show_current_qr));
+        showQr.setOnClickListener(view -> renderAuthenticatorQr());
         addSubheading(getString(R.string.change_pin_title));
         EditText newPin = addInput(getString(R.string.new_pin_hint), true);
         EditText newPinConfirmation = addInput(getString(R.string.repeat_new_pin_hint), true);
@@ -691,7 +722,13 @@ public final class MainActivity extends LocalizedActivity {
         addSection(parentModeGesture);
         addNotice(getString(R.string.parent_mode_gesture_settings_notice), 0xffffcc80);
 
+        content = menu;
         Button save = addButton(getString(R.string.save_settings));
+        save.setLayoutParams(matchWrapParams());
+        save.setTypeface(Typeface.DEFAULT_BOLD);
+        save.setBackgroundTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_focused}, new int[]{}},
+                new int[]{0xffffd54f, 0xff10736b}));
         save.setOnClickListener(view -> {
             long dailyLimit = limitControl.getLimitMillis();
             String scope = selectedApps.isChecked() ? AppScope.SELECTED : AppScope.ALL;
@@ -726,11 +763,18 @@ public final class MainActivity extends LocalizedActivity {
             boolean usbRecoveryEnabled = usbRecovery.isChecked();
             boolean parentModeGestureEnabled = parentModeGesture.isChecked();
             boolean systemSettingsProtectionEnabled = systemSettingsProtection.isChecked();
+            Map<String, Long> limitChanges = new LinkedHashMap<>();
+            for (Map.Entry<String, MinuteLimitControl> entry : appLimitControls.entrySet()) {
+                String name = entry.getKey();
+                Long limit = appLimitEnabledChecks.get(name).isChecked()
+                        ? entry.getValue().getLimitMillis() : null;
+                if (!java.util.Objects.equals(appLimits.get(name), limit)) limitChanges.put(name, limit);
+            }
             int generation = screenGeneration;
             setButtonBusy(save, true, getString(R.string.saving));
             backgroundExecutor.execute(() -> {
                 try {
-                    boolean settingsOk = store.updateSettings(
+                    boolean settingsSaved = store.saveIfCurrent(pinRevision, () -> store.updateSettings(
                             dailyLimit,
                             scope,
                             selected,
@@ -741,10 +785,9 @@ public final class MainActivity extends LocalizedActivity {
                             usbRecoveryEnabled,
                             parentModeGestureEnabled,
                             systemSettingsProtectionEnabled
-                    );
-                    boolean appLimitsOk = applyAppLimitSettings();
-                    boolean settingsSaved = settingsOk && appLimitsOk;
-                    boolean pinSaved = replacementPin.isEmpty() || store.changePin(replacementPin);
+                    ) && store.updateAppLimits(limitChanges));
+                    boolean pinSaved = replacementPin.isEmpty()
+                            || (settingsSaved && store.savePin(replacementPin, false, pinRevision));
                     postToScreen(generation, () -> {
                         if (!settingsSaved) {
                             setButtonBusy(save, false, getString(R.string.save_settings));
@@ -775,7 +818,12 @@ public final class MainActivity extends LocalizedActivity {
             });
         });
 
-        addSubheading(getString(R.string.updates_title));
+        Button lock = addButton(getString(R.string.lock_settings));
+        lock.setOnClickListener(view -> {
+            adminUnlocked = false;
+            renderLockedHome();
+        });
+        content = settingsGroup(menu, R.string.updates_title, false);
         TextView updateStatus = addParagraph(getString(
                 R.string.installed_version,
                 BuildConfig.VERSION_NAME
@@ -785,12 +833,7 @@ public final class MainActivity extends LocalizedActivity {
         UpdateUi updateUi = new UpdateUi(screenGeneration, updateStatus, updateButton);
         updateButton.setOnClickListener(view -> checkForUpdate(updateUi));
 
-        Button lock = addButton(getString(R.string.lock_settings));
-        lock.setOnClickListener(view -> {
-            adminUnlocked = false;
-            renderLockedHome();
-        });
-        addSubheading(getString(R.string.support_title));
+        content = settingsGroup(menu, R.string.support_title, false);
         addParagraph(getString(R.string.support_info));
         ImageView supportQr = new ImageView(this);
         int supportQrSize = Math.min(
@@ -817,6 +860,9 @@ public final class MainActivity extends LocalizedActivity {
                 Toast.makeText(this, R.string.support_address_copied, Toast.LENGTH_SHORT).show();
             }
         });
+        content = menu;
+        if (LimiterAccessibilityService.isRuntimeConnected()) limitControl.valueView.requestFocus();
+        else accessibility.requestFocus();
     }
 
     private void openAppSelection() {
@@ -832,25 +878,6 @@ public final class MainActivity extends LocalizedActivity {
         appSelectionSummary.setText(count == 0
                 ? getString(R.string.apps_not_selected)
                 : getResources().getQuantityString(R.plurals.apps_selected, count, count));
-    }
-
-    private boolean applyAppLimitSettings() {
-        try {
-            for (Map.Entry<String, MinuteLimitControl> entry : appLimitControls.entrySet()) {
-                String packageName = entry.getKey();
-                MinuteLimitControl control = entry.getValue();
-                CheckBox enabled = appLimitEnabledChecks.get(packageName);
-                boolean apply = enabled != null && enabled.isChecked();
-                if (apply) {
-                    store.setAppLimitMillis(packageName, control.getLimitMillis());
-                } else {
-                    store.removeAppLimit(packageName);
-                }
-            }
-            return true;
-        } catch (RuntimeException exception) {
-            return false;
-        }
     }
 
     private Map<String, String> installedAppLabels() {
@@ -871,7 +898,7 @@ public final class MainActivity extends LocalizedActivity {
                     continue;
                 }
                 String packageName = info.activityInfo.packageName;
-                if (destination.containsKey(packageName)) {
+                if (getPackageName().equals(packageName) || destination.containsKey(packageName)) {
                     continue;
                 }
                 CharSequence loaded = info.loadLabel(manager);
@@ -884,10 +911,30 @@ public final class MainActivity extends LocalizedActivity {
 
     private void updateServiceStatus() {
         if (serviceStatus != null) {
-            serviceStatus.setText(isAccessibilityServiceEnabled()
-                    ? R.string.service_enabled
+            boolean running = LimiterAccessibilityService.isRuntimeConnected();
+            serviceStatus.setText(running ? R.string.service_enabled
+                    : isAccessibilityServiceEnabled() ? R.string.service_disconnected
                     : R.string.service_disabled);
-            serviceStatus.setTextColor(isAccessibilityServiceEnabled() ? 0xffa5d6a7 : 0xffffcc80);
+            serviceStatus.setTextColor(running ? 0xff7be0cd : 0xffffcc80);
+        }
+    }
+
+    static boolean isXiaomiDevice(String manufacturer, String brand) {
+        return isXiaomiBrand(manufacturer) || isXiaomiBrand(brand);
+    }
+
+    private static boolean isXiaomiBrand(String name) {
+        return "Xiaomi".equalsIgnoreCase(name) || "Redmi".equalsIgnoreCase(name)
+                || "Poco".equalsIgnoreCase(name);
+    }
+
+    private void openAutostart() {
+        store.grantMaintenanceWindow();
+        try {
+            startActivity(new Intent().setClassName("com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"));
+        } catch (RuntimeException unavailable) {
+            openAppInfo();
         }
     }
 
@@ -1326,6 +1373,7 @@ public final class MainActivity extends LocalizedActivity {
     }
 
     private void clearScreen() {
+        if (serviceStatus != null) serviceStatus.removeCallbacks(serviceRefresh);
         screenGeneration++;
         content.removeAllViews();
         content.setMinimumHeight(0);
@@ -1335,7 +1383,7 @@ public final class MainActivity extends LocalizedActivity {
         serviceStatus = null;
         deviceAdminStatus = null;
         deviceAdminButton = null;
-        LanguageSwitcherView languageSwitcher = new LanguageSwitcherView(this, this::recreate);
+        languageSwitcher = new LanguageSwitcherView(this, this::recreate);
         LinearLayout.LayoutParams languageParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1350,6 +1398,45 @@ public final class MainActivity extends LocalizedActivity {
                 scrollView.scrollTo(0, 0);
             }
         });
+    }
+
+    private LinearLayout settingsGroup(LinearLayout menu, int title, boolean expanded) {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(12), dp(6), dp(12), dp(8));
+        GradientDrawable surface = new GradientDrawable();
+        surface.setCornerRadius(dp(12));
+        surface.setColor(0xff1b2c34);
+        body.setBackground(surface);
+        Button header = new Button(this);
+        header.setAllCaps(false);
+        header.setTextSize(15f);
+        header.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(14), dp(4), dp(14), dp(4));
+        header.setMinHeight(dp(48));
+        header.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        applyTvButtonFocus(header);
+        GradientDrawable shape = new GradientDrawable();
+        shape.setCornerRadius(dp(12));
+        shape.setColor(Color.WHITE);
+        header.setBackground(shape);
+        header.setBackgroundTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_focused},
+                        new int[]{android.R.attr.state_selected}, new int[]{}},
+                new int[]{0xffffd54f, 0xff10655f, 0xff233a45}));
+        header.setOnClickListener(view -> setGroupExpanded(header, body, title, !header.isSelected()));
+        setGroupExpanded(header, body, title, expanded);
+        LinearLayout.LayoutParams row = matchWrapParams();
+        row.topMargin = dp(6);
+        menu.addView(header, row);
+        menu.addView(body, matchWrapParams());
+        return body;
+    }
+
+    private void setGroupExpanded(Button header, LinearLayout body, int title, boolean expanded) {
+        header.setSelected(expanded);
+        header.setText(getString(R.string.settings_section_format, expanded ? "−" : "+", getString(title)));
+        body.setVisibility(expanded ? View.VISIBLE : View.GONE);
     }
 
     private void addTitle(String text) {
@@ -1617,7 +1704,7 @@ public final class MainActivity extends LocalizedActivity {
 
     private void postToScreen(int generation, Runnable action) {
         runOnUiThread(() -> {
-            if (!destroyed && screenGeneration == generation) {
+            if (!destroyed && !isFinishing() && screenGeneration == generation) {
                 action.run();
             }
         });

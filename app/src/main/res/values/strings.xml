@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_section_format">%1$s  %2$s</string>
     <string name="app_name">Android Screen Timer</string>
     <string name="calculator_name">Калькулятор</string>
     <string name="media_name">Медиа-служба</string>
@@ -148,7 +149,14 @@
         <item quantity="many">Выбрано приложений: %d</item>
         <item quantity="other">Выбрано приложений: %d</item>
     </plurals>
-    <string name="service_enabled">Служба контроля: включена</string>
+    <string name="service_enabled">Служба контроля работает</string>
+    <string name="service_disconnected">Служба включена, но не подключена. Если контроль не возобновится, выключите и снова включите службу в специальных возможностях.</string>
+    <string name="service_group">Служба и защита устройства</string>
+    <string name="reminders_group">Перерывы и продление</string>
+    <string name="security_group">PIN, коды и восстановление</string>
+    <string name="individual_limits">Отдельное время для приложений</string>
+    <string name="miui_background_hint">На Xiaomi, Redmi и POCO очистка недавних приложений может остановить контроль. Разрешите автозапуск, выберите «Без ограничений» в настройках батареи и закрепите таймер замком в недавних приложениях. После очистки проверьте статус службы.</string>
+    <string name="open_autostart">Настроить автозапуск</string>
     <string name="service_disabled">Служба контроля: выключена — лимит пока не применяется</string>
     <string name="device_owner_blocked">Device Owner: удаление Android Screen Timer системно запрещено</string>
     <string name="device_owner_unconfirmed">Device Owner активен, но запрет удаления не подтвердился</string>

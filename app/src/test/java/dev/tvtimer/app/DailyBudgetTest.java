@@ -9,6 +9,7 @@ import java.util.Map;
 import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertFalse;
 
 public final class DailyBudgetTest {
     @Test
@@ -43,6 +44,74 @@ public final class DailyBudgetTest {
         assertEquals(120_000L, recreated.getDayState("2026-09-07").getUsedMillis());
     }
 
+    @Test
+    public void extensionGoesToTheBlockedBudgetAndDoesNotAffectOtherApps() {
+        ConfigStore store = new ConfigStore(memoryContext());
+        String day = "2026-12-22";
+        String app = "org.example.video";
+        store.setAppLimitMillis(app, 60_000L);
+        store.applyRemoteAppAdjustment(day, app, -1, "", 10L);
+        assertTrue(store.addExtension(day, app, 600_000L));
+        assertEquals(540_000L, store.getDayState(day).getAppBonusMillis(app));
+        assertEquals(0L, store.getDayState(day).getBonusMillis());
+        assertFalse(store.addExtension(day, "org.example.other", 600_000L));
+        assertTrue(store.addExtension(day, null, 900_000L));
+        assertEquals(900_000L, store.getDayState(day).getBonusMillis());
+        assertEquals(540_000L, store.getDayState(day).getAppBonusMillis(app));
+    }
+
+    @Test
+    public void remotePinInvalidatesOpenGrantsAndOldSettingsSaves() {
+        Context context = memoryContext();
+        ConfigStore store = new ConfigStore(context);
+        assertTrue(store.configure("1024", "6501", 60_000L, AppScope.ALL, null));
+        long oldRevision = store.pinRevision();
+        assertTrue(store.grantParentSettingsLaunch(1000L));
+        assertTrue(store.grantMaintenanceWindow());
+        assertTrue(new ConfigStore(context).replacePinFromController("000047"));
+        assertFalse(store.verifyPin("1024"));
+        assertFalse(store.savePin("1234", false, oldRevision));
+        assertFalse(store.saveIfCurrent(oldRevision, () -> store.setEnforcementEnabled(false)));
+        assertTrue(store.isEnforcementEnabled());
+        assertTrue(store.verifyPin("000047"));
+        assertFalse(store.consumeParentSettingsLaunch(1001L));
+        assertFalse(store.isMaintenanceAllowed(System.currentTimeMillis()));
+        assertTrue(store.consumeEmergencyCode("6501", 1001L));
+        assertFalse(store.consumeEmergencyCode("6501", 1002L));
+    }
+
+    @Test
+    public void concurrentExtensionsAndRemoteAdjustmentsShareTheSameBudget() throws Exception {
+        Context context = memoryContext();
+        ConfigStore local = new ConfigStore(context);
+        ConfigStore remote = new ConfigStore(context);
+        String day = "2026-12-22";
+        String name = "org.example.video";
+        local.setAppLimitMillis(name, 60_000L);
+        java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            java.util.concurrent.Future<?> result = worker.submit(() -> {
+                for (int i = 0; i < 100; i++) remote.applyRemoteAppAdjustment(day, name, -1, "", i);
+            });
+            for (int i = 0; i < 100; i++) assertTrue(local.addExtension(day, name, 120_000L));
+            result.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(6_000_000L, local.getDayState(day).getAppBonusMillis(name));
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    public void localAppEditsDoNotOverwriteOtherLimitsChangedByParent() {
+        Context context = memoryContext();
+        ConfigStore store = new ConfigStore(context);
+        new ConfigStore(context).setAppLimitMillis("org.example.video", 120_000L);
+        store.updateAppLimits(java.util.Collections.singletonMap("org.example.books", 60_000L));
+        assertEquals(120_000L, (long) store.getAppLimitsMillis().get("org.example.video"));
+        assertTrue(store.removeAppLimit("org.example.books"));
+        assertEquals(1, store.getAppLimitsMillis().size());
+    }
+
     private static Context memoryContext() {
         Map<String, Object> values = new HashMap<>();
         SharedPreferences.Editor editor = (SharedPreferences.Editor) Proxy.newProxyInstance(
@@ -51,6 +120,10 @@ public final class DailyBudgetTest {
                 (proxy, method, args) -> {
                     if (method.getName().startsWith("put")) {
                         values.put((String) args[0], args[1]);
+                        return proxy;
+                    }
+                    if (method.getName().equals("remove")) {
+                        values.remove(args[0]);
                         return proxy;
                     }
                     if (method.getName().equals("commit")) return true;

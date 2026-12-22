@@ -127,6 +127,12 @@ final class AdbClient {
             manager.setThrowOnUnauthorised(false);
             boolean connected = manager.connect(host, port);
             if (!connected && !manager.isConnected()) {
+                // One automatic retry: some TVs need a brief pause after the first attempt.
+                ControllerLog.info("ADB/Connect", "First attempt failed, retrying in 500 ms");
+                Thread.sleep(500);
+                connected = manager.connect(host, port);
+            }
+            if (!connected && !manager.isConnected()) {
                 throw new IllegalStateException("ADB did not accept the connection");
             }
             connectedHost = host;
@@ -145,6 +151,7 @@ final class AdbClient {
                     ControllerResultMessages.connected(host, port, result));
             return result;
         } catch (Exception exception) {
+            disconnect();
             ControllerLog.failure("ADB/Connect", requestId, "Connection failed", exception);
             ControllerLog.result("ADB/Connect",
                     ControllerResultMessages.failed("CONNECT", host, port, exception));
@@ -172,7 +179,9 @@ final class AdbClient {
             String packageManagerResponse;
             try {
                 ApkIdentity identity = readApkIdentity(apk);
-                packageManagerResponse = installApk(apk, identity, progress);
+                boolean canVerifyByVersion = !wasInstalled || InstalledPackageProbe.isDifferentVersion(
+                        installedVersionDump(), identity.versionName, identity.versionCode);
+                packageManagerResponse = installApk(apk, identity, progress, canVerifyByVersion);
             } finally {
                 //noinspection ResultOfMethodCallIgnored
                 apk.delete();
@@ -242,14 +251,12 @@ final class AdbClient {
                 if ("1".equals(wireless)) {
                     try {
                         runShell("settings put global adb_wifi_enabled 0");
-                        debugDisabled = !"1".equals(
+                        debugDisabled = "0".equals(
                                 runShell("settings get global adb_wifi_enabled").trim());
-                    } catch (Exception expectedDisconnect) {
-                        ControllerLog.info("ADB/Configure",
-                                "Connection closed while disabling wireless debugging; "
-                                        + "treating as success");
-                        // Losing the connection is the expected success signal here.
-                        debugDisabled = true;
+                    } catch (Exception unverified) {
+                        ControllerLog.warning("ADB/Configure",
+                                "Wireless debugging state could not be verified after the request",
+                                unverified);
                     }
                 }
             }
@@ -287,9 +294,88 @@ final class AdbClient {
         connectedPort = -1;
     }
 
+    synchronized void changePin(String pin) throws Exception {
+        validatePin(pin);
+        if (!manager.isConnected() || connectedHost == null || connectedPort < 1) {
+            throw new IllegalStateException("Connect to the target device first");
+        }
+        String challenge = runShell("content call --uri " + REMOTE_URI
+                + " --method pinChallenge", true);
+        String publicKey = bundleValue(challenge, "pinPublicKey");
+        if (publicKey == null) {
+            throw new UnsupportedOperationException("The TV does not support remote PIN changes");
+        }
+        if (!"true".equals(bundleValue(challenge, "ok"))) {
+            throw new IllegalStateException("PIN challenge was rejected");
+        }
+        byte[] ciphertext;
+        try {
+            if (!publicKey.matches("[A-Za-z0-9_-]+") || publicKey.length() > 4096) {
+                throw new IllegalArgumentException();
+            }
+            byte[] encodedKey = Base64.decode(publicKey, Base64.URL_SAFE | Base64.NO_WRAP);
+            ciphertext = sealPin(pin, encodedKey);
+        } catch (Exception exception) {
+            throw new IllegalStateException("Invalid PIN challenge");
+        }
+        String sealed = Base64.encodeToString(ciphertext,
+                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+        String response = runShell("content call --uri " + REMOTE_URI
+                + " --method changePin --extra " + shellQuote("sealed:s:" + sealed), true);
+        requirePinChanged(response);
+    }
+
+    static void validatePin(String pin) {
+        if (pin == null || !pin.matches("[0-9]{4,8}")) {
+            throw new IllegalArgumentException("PIN must contain 4 to 8 digits");
+        }
+    }
+
+    static byte[] sealPin(String pin, byte[] encodedKey) throws Exception {
+        validatePin(pin);
+        java.security.PublicKey key = java.security.KeyFactory.getInstance("RSA")
+                .generatePublic(new java.security.spec.X509EncodedKeySpec(encodedKey));
+        if (!(key instanceof java.security.interfaces.RSAPublicKey)
+                || ((java.security.interfaces.RSAPublicKey) key).getModulus().bitLength() != 2048) {
+            throw new IllegalArgumentException("Invalid PIN challenge key");
+        }
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance(
+                "RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key,
+                new javax.crypto.spec.OAEPParameterSpec("SHA-256", "MGF1",
+                        java.security.spec.MGF1ParameterSpec.SHA1,
+                        javax.crypto.spec.PSource.PSpecified.DEFAULT));
+        return cipher.doFinal(pin.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    static String bundleValue(String response, String key) {
+        if (response == null) return null;
+        Matcher matcher = Pattern.compile("(?:^|[\\s\\[{,])" + Pattern.quote(key)
+                + "=([^,}\\]\\s]+)(?=[,}\\]\\s]|$)").matcher(response);
+        return matcher.find() ? matcher.group(1) : null;
+    }
+
+    static void requirePinChanged(String response) {
+        if (!"true".equals(bundleValue(response, "ok"))
+                || !"true".equals(bundleValue(response, "pinChanged"))) {
+            throw new IllegalStateException("TV did not confirm the PIN change");
+        }
+    }
     synchronized TimerState readTimerState() throws Exception {
+        boolean existingConnection = manager.isConnected();
         ensureControlConnection();
-        return TimerState.parse(runShell("content call --uri " + REMOTE_URI + " --method state"));
+        String query = "content call --uri " + REMOTE_URI + " --method state";
+        String response;
+        try {
+            response = runShell(query);
+        } catch (Exception failure) {
+            // A sleeping TV can leave a stale socket. Only the read-only poll is safe to replay.
+            if (!existingConnection || failure instanceof InterruptedException
+                    || Thread.currentThread().isInterrupted()) throw failure;
+            ensureControlConnection();
+            response = runShell(query);
+        }
+        return TimerState.parse(response);
     }
 
     synchronized TimerState adjustTimer(int minutes, String comment) throws Exception {
@@ -339,7 +425,14 @@ final class AdbClient {
 
     private void ensureControlConnection() throws Exception {
         if (manager.isConnected()) return;
-        if (connectedHost == null || connectedPort < 1 || !manager.connect(connectedHost, connectedPort))
+        if (connectedHost == null || connectedPort < 1)
+            throw new IllegalStateException("TV is no longer available over Wi-Fi ADB");
+        boolean reconnected = manager.connect(connectedHost, connectedPort);
+        if (!reconnected && !manager.isConnected()) {
+            Thread.sleep(500);
+            reconnected = manager.connect(connectedHost, connectedPort);
+        }
+        if (!reconnected && !manager.isConnected())
             throw new IllegalStateException("TV is no longer available over Wi-Fi ADB");
     }
 
@@ -473,8 +566,13 @@ final class AdbClient {
         return output;
     }
 
+    private String installedVersionDump() throws Exception {
+        return runShell("dumpsys package " + BLOCKER_PACKAGE
+                + " | grep -E 'versionCode=|versionName='");
+    }
+
     private String installApk(File apk, ApkIdentity identity,
-                              ProgressListener progress) throws Exception {
+                              ProgressListener progress, boolean canVerifyByVersion) throws Exception {
         long size = apk.length();
         long requestId = ControllerLog.request("ADB/PackageManager",
                 "exec:cmd package install -r -S " + size + " binary=<omitted>");
@@ -509,9 +607,9 @@ final class AdbClient {
                             + " expectedVersionCode=" + identity.versionCode
                             + "; waiting for the target Package Manager");
             progress.onWaitingForPackageManager(0);
-            String response = readInstallResponse(stream, requestId, identity, progress);
+            String response = readInstallResponse(stream, requestId, identity, progress, canVerifyByVersion);
             ControllerLog.response("ADB/PackageManager", requestId, response);
-            if (!response.toLowerCase(java.util.Locale.ROOT).contains("success")) {
+            if (!InstalledPackageProbe.isSuccess(response)) {
                 throw new IllegalStateException(response.isBlank()
                         ? "Package Manager returned no installation result"
                         : response.trim());
@@ -525,7 +623,7 @@ final class AdbClient {
     }
 
     private String readInstallResponse(AdbStream stream, long requestId, ApkIdentity identity,
-                                       ProgressListener progress) throws Exception {
+                                       ProgressListener progress, boolean canVerifyByVersion) throws Exception {
         ExecutorService reader = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "adb-install-response");
             thread.setDaemon(true);
@@ -538,6 +636,10 @@ final class AdbClient {
             int count;
             while ((count = input.read(buffer)) > 0) {
                 output.append(new String(buffer, 0, count, StandardCharsets.UTF_8));
+                // Some OEMs send the final status line but never close the stream.
+                if (buffer[count - 1] == '\n' && InstalledPackageProbe.isSuccess(output.toString())) {
+                    break;
+                }
             }
             return output.toString();
         });
@@ -552,12 +654,13 @@ final class AdbClient {
                             System.nanoTime() - startedNanos
                     );
                     progress.onWaitingForPackageManager(elapsedSeconds);
+                    // A matching version cannot prove that a same-version reinstall succeeded.
+                    if (!canVerifyByVersion) continue;
                     ControllerLog.info("ADB/PackageManager",
                             "#" + requestId + " final response still open after "
                                     + elapsedSeconds + "s; probing installed package version");
                     try {
-                        String packageDump = runShell("dumpsys package " + BLOCKER_PACKAGE
-                                + " | grep -E 'versionCode=|versionName='");
+                        String packageDump = installedVersionDump();
                         if (InstalledPackageProbe.matches(
                                 packageDump,
                                 identity.versionName,
@@ -611,9 +714,11 @@ final class AdbClient {
     }
 
     private String runShell(String command) throws Exception {
-        String safeCommand = command.contains(REMOTE_URI)
-                ? "content call " + REMOTE_URI + " <parent-control arguments redacted>"
-                : command;
+        return runShell(command, false);
+    }
+
+    private String runShell(String command, boolean sensitive) throws Exception {
+        String safeCommand = shellCommandForLog(command, sensitive);
         long requestId = ControllerLog.request("ADB/Shell", safeCommand);
         // libadb-android 3.1.1 overflows while opening destinations longer than
         // roughly 104 bytes. Open only the short interactive shell destination,
@@ -623,18 +728,82 @@ final class AdbClient {
             output.write((command + "; echo " + END_MARKER + "\n")
                     .getBytes(StandardCharsets.UTF_8));
             output.flush();
-            String response = readResponse(stream, 20, TimeUnit.SECONDS, END_MARKER);
-            String cleaned = response.replace(END_MARKER, "").trim();
-            ControllerLog.response("ADB/Shell", requestId, cleaned);
+            String response = readResponse(stream, 20, TimeUnit.SECONDS, END_MARKER, sensitive);
+            ShellCompletion.requireComplete(response, END_MARKER);
+            String cleaned = sanitizeShellOutput(response);
+            ControllerLog.response("ADB/Shell", requestId, shellResponseForLog(cleaned, sensitive));
             return cleaned;
         } catch (Exception exception) {
-            ControllerLog.failure("ADB/Shell", requestId, "Command failed", exception);
+            try {
+                manager.disconnect();
+            } catch (Exception ignored) {
+                // Preserve the original failure; a later operation may reconnect.
+            }
+            ControllerLog.failure("ADB/Shell", requestId, "Command failed",
+                    sensitive ? null : exception);
+            if (sensitive) {
+                throw new IllegalStateException("PIN request failed; outcome may be unknown");
+            }
             throw exception;
         }
     }
 
+    static String shellCommandForLog(String command, boolean sensitive) {
+        return sensitive || command.contains(REMOTE_URI)
+                ? "<parent-control arguments redacted>" : command;
+    }
+
+    static String shellResponseForLog(String response, boolean sensitive) {
+        return sensitive ? "<sensitive response redacted>" : redactBulkPayload(response);
+    }
+
+    /**
+     * Removes interactive shell echoes (prompt + repeated command) from responses.
+     * Some firmware echoes every written command line, which polluted device labels
+     * and diagnostic entries like {@code device=daan:/ $ getprop ...}.
+     */
+    private static final Pattern SHELL_PROMPT_LINE = Pattern.compile(
+            "^[^\\n$#]{0,64}:/[^\\n$#]*\\s*[$#]\\s?.*$");
+
+    static String sanitizeShellOutput(String raw) {
+        String cleaned = raw == null ? "" : raw;
+        StringBuilder filtered = new StringBuilder(cleaned.length());
+        for (String line : cleaned.split("\n", -1)) {
+            String trimmed = line.replace("\r", "").trim();
+            // Stop at the actual end-marker line (not the echoed command that contains it).
+            if (trimmed.equals(END_MARKER)) {
+                break;
+            }
+            if (trimmed.isEmpty() || isPromptEcho(trimmed)) {
+                continue;
+            }
+            if (filtered.length() > 0) {
+                filtered.append('\n');
+            }
+            filtered.append(trimmed);
+        }
+        return filtered.toString().trim();
+    }
+
+    private static boolean isPromptEcho(String line) {
+        if (line.endsWith("$") || line.endsWith("#")) {
+            return true;
+        }
+        return SHELL_PROMPT_LINE.matcher(line).matches();
+    }
+
+    /** The apps payload is a multi-kilobyte base64 blob; keep diagnostics readable. */
+    private static final Pattern APPS_PAYLOAD = Pattern.compile("appsPayload=[A-Za-z0-9+/=\\-_]+");
+
+    static String redactBulkPayload(String value) {
+        if (value == null || value.isEmpty()) {
+            return value;
+        }
+        return APPS_PAYLOAD.matcher(value).replaceAll("appsPayload=<redacted>");
+    }
+
     private static String readResponse(AdbStream stream, long timeout, TimeUnit unit,
-                                       String completionMarker) throws Exception {
+                                       String completionMarker, boolean sensitive) throws Exception {
         ExecutorService reader = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "adb-response");
             thread.setDaemon(true);
@@ -663,7 +832,7 @@ final class AdbClient {
                 stream.close();
             } catch (Exception closeException) {
                 ControllerLog.warning("ADB/Response",
-                        "Unable to close timed-out ADB stream", closeException);
+                        "Unable to close timed-out ADB stream", sensitive ? null : closeException);
             }
             future.cancel(true);
             throw new IllegalStateException("ADB command timed out", exception);

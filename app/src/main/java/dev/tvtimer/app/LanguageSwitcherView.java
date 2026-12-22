@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -11,6 +13,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 final class LanguageSwitcherView extends LinearLayout {
+    private View focusDownTarget;
+    private View selectedFocusTarget;
+
     interface Listener {
         void onLanguageChanged();
     }
@@ -41,6 +46,21 @@ final class LanguageSwitcherView extends LinearLayout {
         addLanguageButton("EN", R.string.language_english, AppLanguage.ENGLISH, selected, listener);
     }
 
+    View getSelectedFocusTarget() {
+        return selectedFocusTarget;
+    }
+
+    void setFocusDownTarget(View target) {
+        focusDownTarget = target;
+    }
+
+    static boolean moveFocus(int action, int keyCode, int direction, View target) {
+        return action == KeyEvent.ACTION_DOWN && keyCode == direction && target != null
+                && target.isShown() && target.isEnabled()
+                && target.requestFocus(direction == KeyEvent.KEYCODE_DPAD_DOWN
+                        ? View.FOCUS_DOWN : View.FOCUS_UP, null);
+    }
+
     private void addLanguageButton(
             String label,
             int contentDescription,
@@ -57,6 +77,9 @@ final class LanguageSwitcherView extends LinearLayout {
         button.setMinHeight(dp(40));
         button.setPadding(dp(5), 0, dp(5), 0);
         boolean active = language.equals(selected);
+        if (active) {
+            selectedFocusTarget = button;
+        }
         int[][] states = new int[][]{
                 new int[]{android.R.attr.state_focused},
                 new int[]{android.R.attr.state_pressed},
@@ -75,6 +98,8 @@ final class LanguageSwitcherView extends LinearLayout {
             view.animate().scaleX(scale).scaleY(scale).setDuration(90L).start();
             view.setElevation(hasFocus ? dp(8) : dp(1));
         });
+        button.setOnKeyListener((view, keyCode, event) -> moveFocus(
+                event.getAction(), keyCode, KeyEvent.KEYCODE_DPAD_DOWN, focusDownTarget));
         button.setOnClickListener(view -> {
             if (language.equals(new ConfigStore(getContext()).getLanguage())) {
                 return;

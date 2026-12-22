@@ -24,6 +24,7 @@ public final class PinPadView extends LinearLayout {
     private final Listener listener;
     private final GridLayout keys;
     private boolean busy;
+    private View focusUpTarget;
     private final Runnable verificationTimeout = () -> {
         if (busy) {
             DiagnosticLog.warning(getContext(), "PinPad", "Verification timed out; restoring keypad", null);
@@ -41,7 +42,7 @@ public final class PinPadView extends LinearLayout {
         this.listener = listener;
         setOrientation(VERTICAL);
         setGravity(Gravity.CENTER_HORIZONTAL);
-        setFocusable(true);
+        setFocusable(false);
 
         display = new TextView(context);
         display.setTextColor(Color.WHITE);
@@ -50,6 +51,7 @@ public final class PinPadView extends LinearLayout {
         display.setMinWidth(dp(210));
         display.setMinHeight(dp(36));
         display.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        display.setFocusable(false);
         display.setContentDescription(context.getString(R.string.pin_entered_description));
         addView(display, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
 
@@ -111,6 +113,14 @@ public final class PinPadView extends LinearLayout {
         updateDisplay();
     }
 
+    public void setFocusUpTarget(View target) {
+        focusUpTarget = target;
+    }
+
+    public View getInitialFocusTarget() {
+        return keys.getChildCount() > 0 ? keys.getChildAt(0) : null;
+    }
+
     public void requestInitialFocus() {
         if (keys.getChildCount() > 0) {
             keys.getChildAt(0).requestFocus();
@@ -152,6 +162,10 @@ public final class PinPadView extends LinearLayout {
         button.setMinHeight(dp(40));
         button.setAllCaps(false);
         applyTvFocus(button);
+        if (grid.getChildCount() < 3) {
+            button.setOnKeyListener((view, keyCode, event) -> LanguageSwitcherView.moveFocus(
+                    event.getAction(), keyCode, KeyEvent.KEYCODE_DPAD_UP, focusUpTarget));
+        }
         button.setOnClickListener(onClickListener);
         GridLayout.LayoutParams params = new GridLayout.LayoutParams();
         params.width = dp(72);

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Parent Installer</string>
+    <string name="app_name">Parent remote</string>
     <string name="remote_control_title">TV time</string>
     <string name="remote_control_hint">Works at any time through the selected TV. The remaining time refreshes every 5 seconds.</string>
     <string name="remote_code">Permanent PIN or temporary code (4–8 digits)</string>
@@ -15,8 +15,9 @@
     <string name="remote_limit_off">Limit is off</string>
     <string name="remote_limit_on">Limit is on</string>
     <string name="remote_updated">TV updated</string>
-    <string name="global_limit_title">Total time for all apps</string>
-    <string name="app_limits_title">Selected app limit: Save sets it, +/− gives a today-only bonus/penalty (resets at midnight)</string>
+    <string name="global_limit_title">Daily limit</string>
+    <string name="app_limits_title">Apps</string>
+    <string name="adjustment_label">Adjust time for today, min</string>
     <string name="minutes_per_day">Minutes per day</string>
     <string name="save">Save</string>
     <string name="remove">Remove limit</string>
@@ -96,9 +97,20 @@
 <string name="installation_title">TV installation and maintenance</string>
 <string name="choose_app">Choose app</string>
 <string name="today_minutes">Adjustment for today, min</string>
-<string name="add_today">Add for today</string>
-<string name="subtract_today">Subtract for today</string>
+    <string name="add_today">+ Today</string>
+    <string name="subtract_today">− Today</string>
 <string name="save_daily">Save daily limit</string>
 <string name="change_tv">Switch TV</string>
 <string name="app_budget_summary">Limit: %1$s · Today: %2$s\nUsed: %3$s</string>
+<string name="connection_active">TV connected</string>
+<string name="connection_inactive">TV disconnected</string>
+<string name="change_tv_pin">Change TV PIN</string>
+<string name="new_tv_pin">New PIN</string>
+<string name="confirm_tv_pin">Confirm PIN</string>
+<string name="invalid_tv_pin">Enter 4 to 8 digits</string>
+<string name="tv_pin_mismatch">PINs do not match</string>
+<string name="tv_pin_changed">TV PIN changed</string>
+<string name="tv_pin_update_required">Update the app on the TV</string>
+<string name="tv_pin_unknown">Could not determine the result. Check the PIN on the TV.</string>
+<string name="connection_unknown">TV connection unconfirmed</string>
 </resources>

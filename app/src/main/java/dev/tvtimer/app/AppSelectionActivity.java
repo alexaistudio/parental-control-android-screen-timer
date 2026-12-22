@@ -34,6 +34,7 @@ public final class AppSelectionActivity extends LocalizedActivity {
     private final ExecutorService loader = Executors.newSingleThreadExecutor();
     private final Map<String, CheckBox> checks = new LinkedHashMap<>();
     private ConfigStore store;
+    private long pinRevision;
     private LinearLayout appList;
     private Set<String> previouslySelected = Collections.emptySet();
     private boolean loaded;
@@ -43,6 +44,7 @@ public final class AppSelectionActivity extends LocalizedActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         store = new ConfigStore(this);
+        pinRevision = store.pinRevision();
         ArrayList<String> restored = savedInstanceState == null
                 ? null
                 : savedInstanceState.getStringArrayList(STATE_SELECTED_PACKAGES);
@@ -242,7 +244,7 @@ public final class AppSelectionActivity extends LocalizedActivity {
     }
 
     private boolean persistCurrentSelection() {
-        return store.updateSelectedPackages(currentSelection());
+        return store.saveIfCurrent(pinRevision, () -> store.updateSelectedPackages(currentSelection()));
     }
 
     private Drawable loadApplicationIcon(String packageName) {

@@ -58,8 +58,12 @@ The [latest release](https://github.com/alexaistudio/parental-control-android-sc
 
 | Where it goes | File to download |
 | --- | --- |
-| Your child's TV, tablet, or phone | **AndroidScreenTimer-1.5.0.apk** — the screen-time limiter |
-| A parent's Android phone, to install the limiter on another device | **AndroidScreenTimer-Parent-1.5.0.apk** — the installer with the limiter included |
+| Your child's TV, tablet, or phone | **AndroidScreenTimer-1.6.0.apk** — the screen-time limiter |
+| A parent's Android phone, to install the limiter on another device | **AndroidScreenTimer-Parent-1.6.0.apk** — the installer with the limiter included |
+
+**Change the TV PIN from a phone.** Update both apps to 1.6.0, connect to the intended TV and check its address. Tap “Change TV PIN” and enter the new 4–8 digit PIN twice. The old PIN is not required. Authenticator and emergency codes still work.
+
+Any device with authorized ADB access can change the PIN. Use a trusted network, forget unused pairings and turn debugging off when you no longer need the remote.
 
 **Install directly:** put the limiter on your child's device, open it, and complete setup:
 

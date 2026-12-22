@@ -25,6 +25,8 @@ final class ControllerLog {
     private static final int RETAIN_BYTES = 384 * 1024;
     private static final int MAX_RESULTS_BYTES = 64 * 1024;
     private static final int RETAIN_RESULTS_BYTES = 48 * 1024;
+    /** Long raw shell output (for example, full Bundle dumps) is clipped to keep the log readable. */
+    private static final int MAX_ENTRY_CHARS = 600;
     private static final Object LOCK = new Object();
     private static final AtomicLong REQUEST_IDS = new AtomicLong();
 
@@ -99,8 +101,8 @@ final class ControllerLog {
         String threadName = Thread.currentThread().getName();
         String timestamp = timestamp();
         String entry = timestamp + " RESULT [" + safe(threadName) + "] "
-                + safe(source) + " - " + SecretRedactor.redact(message).replace("\r", "") + "\n";
-        Log.i(TAG, "RESULT " + source + ": " + SecretRedactor.redact(message));
+                + safe(source) + " - " + clip(SecretRedactor.redact(message).replace("\r", "")) + "\n";
+        Log.i(TAG, "RESULT " + source + ": " + clip(SecretRedactor.redact(message)));
         synchronized (LOCK) {
             appendBounded(resultsFile(), entry.getBytes(StandardCharsets.UTF_8),
                     MAX_RESULTS_BYTES, RETAIN_RESULTS_BYTES, timestamp, threadName);
@@ -142,7 +144,7 @@ final class ControllerLog {
                 .append(level).append(' ')
                 .append('[').append(safe(threadName)).append("] ")
                 .append(safe(source)).append(" - ")
-                .append(SecretRedactor.redact(message).replace("\r", ""))
+                .append(clip(SecretRedactor.redact(message).replace("\r", "")))
                 .append('\n');
         if (throwable != null) {
             StringWriter trace = new StringWriter();
@@ -229,5 +231,15 @@ final class ControllerLog {
 
     private static String safe(String value) {
         return value == null ? "unknown" : value.replace("\r", " ").replace("\n", " ");
+    }
+
+    /** Clips long single-line log payloads so one raw shell dump cannot flood the file. */
+    private static String clip(String value) {
+        if (value == null || value.length() <= MAX_ENTRY_CHARS) {
+            return value;
+        }
+        int total = value.length();
+        return value.substring(0, MAX_ENTRY_CHARS)
+                + " …[clipped, " + (total - MAX_ENTRY_CHARS) + " more chars]";
     }
 }

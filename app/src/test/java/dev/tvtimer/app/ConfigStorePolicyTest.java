@@ -7,6 +7,14 @@ import static org.junit.Assert.assertTrue;
 
 public final class ConfigStorePolicyTest {
     @Test
+    public void identifiesXiaomiVariantsWithoutShowingVendorStepsOnAllPhones() {
+        assertTrue(MainActivity.isXiaomiDevice("Xiaomi", "Redmi"));
+        assertTrue(MainActivity.isXiaomiDevice(null, "POCO"));
+        assertTrue(MainActivity.isXiaomiDevice("REDMI", null));
+        assertFalse(MainActivity.isXiaomiDevice("Samsung", "samsung"));
+    }
+
+    @Test
     public void runtimeRefreshIgnoresFrequentUsageAndPinWrites() {
         assertTrue(ConfigStore.affectsRuntimeConfiguration(null));
         assertTrue(ConfigStore.affectsRuntimeConfiguration("enforcement_enabled"));
@@ -22,6 +30,9 @@ public final class ConfigStorePolicyTest {
         assertTrue(ConfigStore.affectsRuntimeConfiguration("authenticator_secret"));
         assertTrue(ConfigStore.affectsRuntimeConfiguration("usage_warning_interval_minutes"));
         assertTrue(ConfigStore.affectsRuntimeConfiguration("language"));
+        assertTrue(ConfigStore.affectsRuntimeConfiguration("remote_pin_revision"));
+        assertTrue(ConfigStore.isRemotePinChange("remote_pin_revision"));
+        assertFalse(ConfigStore.isRemotePinChange("pin_hash"));
         assertTrue(ConfigStore.isLanguagePreference("language"));
         assertTrue(ConfigStore.isParentModeGesturePreference("parent_mode_gesture_enabled"));
 

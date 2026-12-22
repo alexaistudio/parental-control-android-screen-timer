@@ -1,22 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Родительский установщик</string>
+    <string name="app_name">Пульт родителя</string>
     <string name="remote_control_title">Время на ТВ</string>
     <string name="remote_control_hint">Работает в любой момент через выбранный ТВ. Обновление — каждые 5 секунд.</string>
     <string name="remote_code">Постоянный PIN или временный код (4–8 цифр)</string>
     <string name="remote_not_refreshed">Получаю остаток времени…</string>
     <string name="remote_refresh">Обновить остаток</string>
     <string name="remote_minutes">На сегодня, мин</string>
-    <string name="remote_subtract">− Убрать</string>
-    <string name="remote_add">+ Добавить</string>
+    <string name="remote_subtract">− мин</string>
+    <string name="remote_add">+ мин</string>
     <string name="remote_comment">Комментарий на экране ТВ (необязательно)</string>
     <string name="remote_remaining">Осталось: %1$s</string>
     <string name="remote_details">Использовано: %1$s · Бонус: %2$s · Лимит: %3$s</string>
     <string name="remote_limit_off">Лимит выключен</string>
     <string name="remote_limit_on">Лимит включён</string>
     <string name="remote_updated">ТВ обновлён</string>
-    <string name="global_limit_title">Общее время на все приложения</string>
-    <string name="app_limits_title">Лимит выбранного приложения: «Сохранить» задаёт лимит, +/− даёт бонус/штраф только на сегодня (сброс в полночь)</string>
+    <string name="global_limit_title">Общий лимит</string>
+    <string name="app_limits_title">Приложения</string>
+    <string name="adjustment_label">Изменить время на сегодня, мин</string>
     <string name="minutes_per_day">Минут в день</string>
     <string name="save">Сохранить</string>
     <string name="remove">Убрать лимит</string>
@@ -96,9 +97,20 @@
 <string name="installation_title">Установка и обслуживание ТВ</string>
 <string name="choose_app">Выбрать приложение</string>
 <string name="today_minutes">Изменение на сегодня, мин</string>
-<string name="add_today">Добавить на сегодня</string>
-<string name="subtract_today">Убавить на сегодня</string>
+    <string name="add_today">+ Сегодня</string>
+    <string name="subtract_today">− Сегодня</string>
 <string name="save_daily">Сохранить дневной лимит</string>
 <string name="change_tv">Другой телевизор</string>
 <string name="app_budget_summary">Лимит: %1$s · Сегодня: %2$s\nИспользовано: %3$s</string>
+<string name="connection_active">ТВ подключён</string>
+<string name="connection_inactive">ТВ не подключён</string>
+<string name="change_tv_pin">Изменить PIN телевизора</string>
+<string name="new_tv_pin">Новый PIN</string>
+<string name="confirm_tv_pin">Повторите PIN</string>
+<string name="invalid_tv_pin">Введите от 4 до 8 цифр</string>
+<string name="tv_pin_mismatch">PIN не совпадают</string>
+<string name="tv_pin_changed">PIN телевизора изменён</string>
+<string name="tv_pin_update_required">Обновите приложение на телевизоре</string>
+<string name="tv_pin_unknown">Не удалось определить результат. Проверьте PIN на телевизоре.</string>
+<string name="connection_unknown">Связь с ТВ не подтверждена</string>
 </resources>

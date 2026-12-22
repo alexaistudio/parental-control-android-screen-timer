@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_section_format">%1$s  %2$s</string>
     <string name="app_name">Android Screen Timer</string>
     <string name="calculator_name">Calculator</string>
     <string name="media_name">Media Service</string>
@@ -140,7 +141,14 @@
         <item quantity="one">%d app selected</item>
         <item quantity="other">%d apps selected</item>
     </plurals>
-    <string name="service_enabled">Control service: enabled</string>
+    <string name="service_enabled">Control service running</string>
+    <string name="service_disconnected">Service enabled but disconnected. If control does not resume, turn the service off and back on in Accessibility.</string>
+    <string name="service_group">Service and device protection</string>
+    <string name="reminders_group">Breaks and extensions</string>
+    <string name="security_group">PIN, codes and recovery</string>
+    <string name="individual_limits">Separate time for individual apps</string>
+    <string name="miui_background_hint">On Xiaomi, Redmi and POCO, clearing recent apps can stop control. Allow background autostart, set Battery saver to No restrictions and lock the timer in Recents. Check the service status after clearing apps.</string>
+    <string name="open_autostart">Set up autostart</string>
     <string name="service_disabled">Control service: disabled — the limit is not active yet</string>
     <string name="device_owner_blocked">Device Owner: Android is blocking Android Screen Timer uninstall</string>
     <string name="device_owner_unconfirmed">Device Owner is active, but uninstall blocking was not confirmed</string>

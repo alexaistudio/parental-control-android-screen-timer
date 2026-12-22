@@ -18,14 +18,14 @@ final class RemovalProtectionPolicy {
     ) {
         String packageValue = lower(packageName);
         String classValue = lower(className);
-        if (isInstallerPackage(packageValue)
-                || (protectSystemSettings && isSettingsPackage(packageValue))) {
-            return true;
-        }
-        if (classValue.isEmpty()) {
-            return false;
-        }
-        if (containsAny(
+        boolean settings = isSettingsPackage(packageValue);
+        boolean installer = isInstallerPackage(packageValue);
+        if (!settings && !installer && !packageValue.equals("android")) return false;
+        // The installer also hosts ordinary runtime permission prompts.
+        if (installer && containsAny(classValue, "grantpermissions", "requestpermissions",
+                "reviewpermissions", "permissiondialog")) return false;
+        if (installer || (protectSystemSettings && settings)) return true;
+        return containsAny(
                 classValue,
                 "uninstall",
                 "deletepackage",
@@ -39,14 +39,7 @@ final class RemovalProtectionPolicy {
                 "accessibilitysettings",
                 "accessibilityservice",
                 "deviceadmin"
-        )) {
-            return true;
-        }
-        if (packageValue.contains("settings") && classValue.contains("accessibility")) {
-            return true;
-        }
-        return isInstallerPackage(packageValue)
-                && containsAny(classValue, "package", "install", "permission");
+        ) || (settings && classValue.contains("accessibility"));
     }
 
     static boolean isProtectionPackage(String packageName) {
@@ -72,16 +65,17 @@ final class RemovalProtectionPolicy {
     }
 
     private static boolean isSettingsPackage(String value) {
-        return value.contains("settings")
-                || value.contains("securitycenter")
-                || value.contains("security")
-                || value.contains("systemmanager")
-                || value.contains("packagecontrol");
+        return value.endsWith(".settings") || value.endsWith(".tvsettings")
+                || value.endsWith(".settings.intelligence") && value.startsWith("com.android.")
+                || value.equals("com.miui.securitycenter")
+                || value.equals("com.huawei.systemmanager")
+                || value.equals("com.honor.systemmanager")
+                || value.endsWith(".packagecontrol");
     }
 
     private static boolean isInstallerPackage(String value) {
-        return value.contains("packageinstaller")
-                || value.contains("permissioncontroller");
+        return value.endsWith(".packageinstaller")
+                || value.endsWith(".permissioncontroller");
     }
 
     private static boolean containsAny(String value, String... needles) {

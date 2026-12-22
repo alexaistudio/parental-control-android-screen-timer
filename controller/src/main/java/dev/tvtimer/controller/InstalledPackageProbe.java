@@ -10,6 +10,17 @@ final class InstalledPackageProbe {
     private InstalledPackageProbe() {
     }
 
+    static boolean isDifferentVersion(String dump, String name, long code) {
+        return dump != null && VERSION_CODE.matcher(dump).find() && VERSION_NAME.matcher(dump).find()
+                && !matches(dump, name, code);
+    }
+
+    static boolean isSuccess(String response) {
+        String result = response.trim();
+        return result.equals("Success") || result.endsWith("\nSuccess")
+                || result.startsWith("Success (verified installed version=");
+    }
+
     static boolean matches(String packageDump, String expectedVersionName,
                            long expectedVersionCode) {
         if (packageDump == null || expectedVersionName == null) {

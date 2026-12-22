@@ -71,6 +71,7 @@ public final class LimiterAccessibilityService extends AccessibilityService {
     private boolean countedGlobalDuringPreviousInterval;
     private String countedPackageDuringPreviousInterval;
     private boolean connected;
+    private static volatile boolean runtimeConnected;
     private boolean evaluating;
     private String evaluatedDay;
     private boolean configurationPresent;
@@ -104,9 +105,14 @@ public final class LimiterAccessibilityService extends AccessibilityService {
     private boolean parentModeGestureEnabled = true;
     private ModeSwitchFrameLayout blockerRoot;
     private LinearLayout blockerPanel;
+    private LanguageSwitcherView blockerLanguage;
     private View adjustmentNoticeView;
     private long shownAdjustmentNoticeId;
     private Runnable dismissAdjustmentNotice;
+
+    static boolean isRuntimeConnected() {
+        return runtimeConnected;
+    }
 
     @Override
     protected void attachBaseContext(Context newBase) {
@@ -149,6 +155,10 @@ public final class LimiterAccessibilityService extends AccessibilityService {
             preferenceListener = (preferences, key) -> {
                 if (ConfigStore.affectsRuntimeConfiguration(key)) {
                     handler.post(() -> {
+                        if (!connected) return;
+                        if (ConfigStore.isRemotePinChange(key)) {
+                            removeBlocker();
+                        }
                         boolean parentModeGestureChanged =
                                 ConfigStore.isParentModeGesturePreference(key);
                         if (ConfigStore.isLanguagePreference(key)) {
@@ -165,6 +175,7 @@ public final class LimiterAccessibilityService extends AccessibilityService {
             };
             store.registerListener(preferenceListener);
             connected = true;
+            runtimeConnected = true;
             handler.removeCallbacks(ticker);
             handler.post(ticker);
             DiagnosticLog.info(
@@ -194,10 +205,6 @@ public final class LimiterAccessibilityService extends AccessibilityService {
             return;
         }
         int type = event.getEventType();
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                && type != AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-            return;
-        }
         CharSequence packageName = event.getPackageName();
         if (packageName == null) {
             return;
@@ -205,24 +212,17 @@ public final class LimiterAccessibilityService extends AccessibilityService {
         String nextPackage = packageName.toString();
         CharSequence className = event.getClassName();
         String nextClass = className == null ? null : className.toString();
+        if (!ForegroundEventPolicy.isScreenTransition(nextClass,
+                type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)) return;
+        boolean ownScreen = nextPackage.equals(getPackageName());
+        if (ownScreen && !MainActivity.class.getName().equals(nextClass)
+                && !AppSelectionActivity.class.getName().equals(nextClass)) return;
+        boolean sensitive = RemovalProtectionPolicy.isSensitiveScreen(
+                nextPackage, nextClass, systemSettingsProtectionEnabled);
+        if (!sensitive && !ownScreen && !ForegroundEventPolicy.shouldReplaceActivePackage(
+                nextPackage, nextClass, getPackageName(), MainActivity.class.getName(), true)) return;
         boolean protectionWasActive = protectedScreenActive;
-        if (nextPackage.equals(getPackageName())
-                && MainActivity.class.getName().equals(nextClass)) {
-            protectedScreenActive = false;
-        } else if (!nextPackage.equals(getPackageName())) {
-            if (RemovalProtectionPolicy.isSensitiveScreen(
-                    nextPackage,
-                    nextClass,
-                    systemSettingsProtectionEnabled
-            )) {
-                protectedScreenActive = true;
-            } else if (!RemovalProtectionPolicy.isProtectionPackage(
-                    nextPackage,
-                    systemSettingsProtectionEnabled
-            )) {
-                protectedScreenActive = false;
-            }
-        }
+        protectedScreenActive = sensitive;
         if (protectionWasActive != protectedScreenActive) {
             if (protectedScreenActive) {
                 protectionEligibleAtElapsed = SystemClock.elapsedRealtime()
@@ -241,30 +241,17 @@ public final class LimiterAccessibilityService extends AccessibilityService {
                         TAG,
                         "Sensitive screen cleared"
                 );
-                evaluateNow();
             }
         }
-        if (!launchablePackages.isEmpty()
-                && !launchablePackages.contains(nextPackage)
-                && !homePackages.contains(nextPackage)
-                && !targetPackages.contains(nextPackage)
-                && !nextPackage.equals(getPackageName())) {
-            return;
-        }
-        if (!ForegroundEventPolicy.shouldReplaceActivePackage(
-                nextPackage,
-                nextClass,
-                getPackageName(),
-                MainActivity.class.getName(),
-                type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        )) {
-            return;
-        }
-        if (!nextPackage.equals(activePackage)) {
-            evaluateNow();
-            activePackage = nextPackage;
-            countedDuringPreviousInterval = false;
-            lastTickElapsed = SystemClock.elapsedRealtime();
+        // Account the last interval against its recorded package, but only draw for the new one.
+        boolean trackable = !sensitive && (ownScreen || homePackages.contains(nextPackage)
+                || targetPackages.contains(nextPackage) || appLimitsMillis.containsKey(nextPackage)
+                || launchablePackages.isEmpty() || launchablePackages.contains(nextPackage));
+        String foreground = trackable ? nextPackage : null;
+        if (!java.util.Objects.equals(foreground, activePackage)
+                || protectionWasActive != protectedScreenActive) {
+            activePackage = foreground;
+            if (parentModeActive && blockerReason != BlockReason.RECOVERY) removeBlocker();
             evaluateNow();
         }
     }
@@ -302,6 +289,18 @@ public final class LimiterAccessibilityService extends AccessibilityService {
         } else if (hadTimer) {
             evaluateNow();
         }
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // A task dismissal is not a request to disable the system-bound service.
+        if (connected) {
+            evaluateNow();
+            flushPendingUsage();
+            handler.removeCallbacks(ticker);
+            handler.postDelayed(ticker, TICK_MILLIS);
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
@@ -441,7 +440,8 @@ public final class LimiterAccessibilityService extends AccessibilityService {
                         targetPackages
                 );
         Long appLimit = appLimitsMillis.get(activePackage);
-        boolean appTargetActive = enforcementEnabled && interactive && appLimit != null;
+        boolean appTargetActive = enforcementEnabled && interactive && appLimit != null
+                && !getPackageName().equals(activePackage) && !homePackages.contains(activePackage);
         globalTargetActive = globalTargetActive && !appTargetActive;
         boolean targetActive = globalTargetActive || appTargetActive;
 
@@ -460,12 +460,8 @@ public final class LimiterAccessibilityService extends AccessibilityService {
         long pendingAppUsed = pendingValue == null ? 0L : pendingValue;
         long appUsed = storedAppUsed > Long.MAX_VALUE - pendingAppUsed
                 ? Long.MAX_VALUE : storedAppUsed + pendingAppUsed;
-        long appBudget;
-        try { appBudget = Math.addExact(appLimit == null ? 0L : appLimit,
-                dayState.getAppBonusMillis(activePackage)); }
-        catch (ArithmeticException exception) { appBudget = dayState.getAppBonusMillis(activePackage) > 0L
-                ? Long.MAX_VALUE : Long.MIN_VALUE; }
-        long appRemaining = appTargetActive ? Math.max(0L, appBudget - appUsed) : Long.MAX_VALUE;
+        long appRemaining = appTargetActive ? LimitMath.remaining(appLimit,
+                dayState.getAppBonusMillis(activePackage), appUsed) : Long.MAX_VALUE;
         long remaining = Math.min(globalRemaining, appRemaining);
 
         if (!targetActive) {
@@ -634,6 +630,8 @@ public final class LimiterAccessibilityService extends AccessibilityService {
         );
         languageParams.setMargins(0, dp(16), dp(18), 0);
         root.addView(languageSwitcher, languageParams);
+        blockerLanguage = languageSwitcher;
+        linkBlockerFocus(initialFocus);
 
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -668,6 +666,7 @@ public final class LimiterAccessibilityService extends AccessibilityService {
                 blockerView = null;
                 blockerRoot = null;
                 blockerPanel = null;
+                blockerLanguage = null;
                 blockerReason = null;
                 parentModeActive = false;
             }
@@ -675,8 +674,18 @@ public final class LimiterAccessibilityService extends AccessibilityService {
         }
     }
 
+    private void linkBlockerFocus(View target) {
+        if (target instanceof PinPadView) {
+            PinPadView pad = (PinPadView) target;
+            pad.setFocusUpTarget(blockerLanguage.getSelectedFocusTarget());
+            target = pad.getInitialFocusTarget();
+        }
+        blockerLanguage.setFocusDownTarget(target);
+    }
+
     private PinPadView renderChildPinPrompt(LinearLayout panel, BlockReason reason) {
         int generation = ++pinPromptGeneration;
+        long pinRevision = store.pinRevision();
         panel.removeAllViews();
         String titleText = reason == BlockReason.TIME_LIMIT
                 ? getString(R.string.time_finished_title)
@@ -707,6 +716,7 @@ public final class LimiterAccessibilityService extends AccessibilityService {
                 handler.post(() -> {
                     if (!connected
                             || blockerView == null
+                            || pinRevision != store.pinRevision()
                             || generation != pinPromptGeneration) {
                         recoverStalePinPrompt(holder[0], reason, generation);
                         return;
@@ -754,6 +764,7 @@ public final class LimiterAccessibilityService extends AccessibilityService {
         parentModeActive = true;
         blockerRoot.setBackgroundColor(0xff0b3558);
         PinPadView pinPad = renderParentPinPrompt(blockerPanel, reason);
+        linkBlockerFocus(pinPad);
         pinPad.post(pinPad::requestInitialFocus);
     }
 
@@ -771,6 +782,7 @@ public final class LimiterAccessibilityService extends AccessibilityService {
         instructions.setGravity(Gravity.CENTER);
         panel.addView(instructions, wrapParams(dp(10)));
 
+        long pinRevision = store.pinRevision();
         final PinPadView[] holder = new PinPadView[1];
         holder[0] = new PinPadView(this, pin -> {
             holder[0].setBusy(true);
@@ -785,12 +797,13 @@ public final class LimiterAccessibilityService extends AccessibilityService {
                 }
                 boolean result = verified;
                 handler.post(() -> {
-                    if (!connected || blockerView == null || generation != pinPromptGeneration) {
+                    if (!connected || blockerView == null || generation != pinPromptGeneration
+                            || pinRevision != store.pinRevision()) {
                         recoverStalePinPrompt(holder[0], reason, generation);
                         return;
                     }
                     if (result) {
-                        renderParentActions(panel, reason);
+                        linkBlockerFocus(renderParentActions(panel, reason));
                     } else {
                         holder[0].showError(getString(R.string.parent_pin_invalid));
                     }
@@ -994,13 +1007,15 @@ public final class LimiterAccessibilityService extends AccessibilityService {
             return;
         }
         PinPadView pinPad = renderChildPinPrompt(blockerPanel, reason);
+        linkBlockerFocus(pinPad);
         pinPad.post(pinPad::requestInitialFocus);
     }
 
     private void grantExtension(int minutes) {
         flushPendingUsage();
         String day = DayKey.localDay(System.currentTimeMillis());
-        if (store.addBonus(day, ExtensionDurationPolicy.toMillis(minutes))) {
+        String limitedPackage = appLimitsMillis.containsKey(activePackage) ? activePackage : null;
+        if (store.addExtension(day, limitedPackage, ExtensionDurationPolicy.toMillis(minutes))) {
             removeBlocker();
             countedDuringPreviousInterval = false;
             lastTickElapsed = SystemClock.elapsedRealtime();
@@ -1075,17 +1090,18 @@ public final class LimiterAccessibilityService extends AccessibilityService {
                 }
                 if (Intent.ACTION_CLOSE_SYSTEM_DIALOGS.equals(action)
                         && RemovalProtectionPolicy.isHomeNavigationReason(systemDialogReason)
-                        && blockerReason == BlockReason.REMOVAL_PROTECTION) {
+                        && (protectedScreenActive || blockerReason == BlockReason.TIME_LIMIT)) {
                     DiagnosticLog.info(
                             LimiterAccessibilityService.this,
                             TAG,
                             "System navigation closed the protected screen"
                     );
                     protectedScreenActive = false;
+                    activePackage = null;
                     protectionEligibleAtElapsed = 0L;
                     countedDuringPreviousInterval = false;
                     lastTickElapsed = SystemClock.elapsedRealtime();
-                    removeBlocker();
+                    removeAllOverlays();
                     return;
                 }
                 if (Intent.ACTION_SCREEN_OFF.equals(action)) {
@@ -1210,8 +1226,8 @@ public final class LimiterAccessibilityService extends AccessibilityService {
     private void shutdown() {
         boolean wasConnected = connected;
         connected = false;
-        handler.removeCallbacks(connector);
-        handler.removeCallbacks(ticker);
+        runtimeConnected = false;
+        handler.removeCallbacksAndMessages(null);
         flushPendingUsage();
         countedDuringPreviousInterval = false;
         removeAllOverlays();
@@ -1293,6 +1309,7 @@ public final class LimiterAccessibilityService extends AccessibilityService {
             }
             blockerRoot = null;
             blockerPanel = null;
+            blockerLanguage = null;
             blockerReason = null;
             parentModeActive = false;
             pendingWarningMinutes = 0L;

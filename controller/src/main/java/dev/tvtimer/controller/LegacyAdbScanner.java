@@ -38,17 +38,16 @@ final class LegacyAdbScanner {
                 continue;
             }
             workers.execute(() -> {
-                long requestId = ControllerLog.request("LegacyScan/TCP",
-                        "connect host=" + host + " port=5555 timeoutMs=180");
                 try (Socket socket = new Socket()) {
                     socket.connect(new InetSocketAddress(host, 5555), 180);
-                    ControllerLog.response("LegacyScan/TCP", requestId, "port=open");
+                    ControllerLog.result("LegacyScan/TCP", "FOUND target=" + host + ":5555");
                     listener.onFound(new DeviceEndpoint(host, host, -1, 5555));
+                } catch (java.net.SocketTimeoutException | java.net.ConnectException ignored) {
+                    // Closed ports/timeouts are the expected result for almost every
+                    // address; logging each probe flooded the diagnostics file.
                 } catch (Exception exception) {
-                    ControllerLog.response("LegacyScan/TCP", requestId,
-                            "port=closed exception=" + exception.getClass().getSimpleName()
-                                    + " message=" + exception.getMessage());
-                    // Closed ports are the expected result for almost every address.
+                    ControllerLog.warning("LegacyScan", "Unexpected probe failure host=" + host,
+                            exception);
                 }
             });
         }
