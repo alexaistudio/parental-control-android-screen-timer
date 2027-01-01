@@ -6,12 +6,24 @@
       <Button android:id="@+id/buttonEn" android:layout_width="52dp" android:layout_height="wrap_content" android:minHeight="48dp" android:text="EN" android:textAllCaps="false" android:layout_marginTop="6dp" />
     </LinearLayout>
     <TextView android:id="@+id/textConnection" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="@string/connection_inactive" android:textColor="@color/controller_muted" android:textSize="14sp" />
+    <LinearLayout android:id="@+id/panelDeviceActions" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:baselineAligned="false" android:visibility="gone" android:layout_marginTop="6dp">
+      <Button android:id="@+id/buttonName" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:minHeight="48dp" android:text="@string/device_name" android:textAllCaps="false" />
+      <Button android:id="@+id/buttonChangeTv" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:layout_marginStart="6dp" android:minHeight="48dp" android:text="@string/change_tv" android:textAllCaps="false" />
+    </LinearLayout>
+    <LinearLayout android:id="@+id/panelSaved" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone" android:layout_marginTop="12dp" android:background="@drawable/panel_background">
+      <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/saved_devices" android:textColor="@color/controller_text" android:textSize="18sp" android:textStyle="bold" />
+      <LinearLayout android:id="@+id/savedList" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:layout_marginTop="6dp" />
+    </LinearLayout>
     <LinearLayout android:id="@+id/panelDiscovery" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:background="@drawable/panel_background" android:orientation="vertical">
       <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/step_two_title" android:textColor="@color/controller_text" android:textSize="18sp" android:textStyle="bold" />
       <TextView android:id="@+id/textScanHint" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="@string/scan_hint" android:textColor="@color/controller_muted" android:textSize="14sp" />
       <Button android:id="@+id/buttonScan" android:backgroundTint="@color/controller_primary" android:textColor="@color/controller_background" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="@string/scan" android:textAllCaps="false" android:minHeight="48dp" />
       <ProgressBar android:id="@+id/progressScan" style="?android:attr/progressBarStyleHorizontal" android:layout_width="match_parent" android:layout_height="4dp" android:layout_marginTop="8dp" android:indeterminate="true" android:visibility="gone" />
       <LinearLayout android:id="@+id/deviceList" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:orientation="vertical" />
+    </LinearLayout>
+    <LinearLayout android:id="@+id/panelSetup" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/panel_background" android:layout_marginTop="12dp" android:visibility="gone">
+      <TextView android:id="@+id/textSetup" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="@string/timer_checking" android:textColor="@color/controller_text" android:textSize="15sp" />
+      <Button android:id="@+id/buttonCheckTimer" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:minHeight="48dp" android:text="@string/check_timer" android:textAllCaps="false" />
     </LinearLayout>
     <LinearLayout android:id="@+id/panelRemoteControl" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:background="@drawable/panel_background" android:orientation="vertical" android:visibility="gone">
 
@@ -51,14 +63,12 @@
         </LinearLayout>
         <EditText android:id="@+id/editRemoteComment" android:layout_width="match_parent" android:layout_height="50dp" android:autofillHints="" android:hint="@string/remote_comment" android:inputType="textCapSentences" android:maxLength="32" android:maxLines="1" />
       </LinearLayout>
-      <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:baselineAligned="false">
-        <Button android:id="@+id/buttonChangePin" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:minHeight="48dp" android:text="@string/change_tv_pin" />
-        <Button android:id="@+id/buttonChangeTv" android:layout_width="0dp" android:layout_weight="1" android:layout_marginStart="8dp" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:minHeight="48dp" android:text="@string/change_tv" />
-      </LinearLayout>
+      <Button android:id="@+id/buttonChangePin" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:minHeight="48dp" android:text="@string/change_tv_pin" android:textAllCaps="false" />
     </LinearLayout>
     <Button android:id="@+id/buttonAdvancedConnection" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="@string/advanced_connection" android:textAllCaps="false" android:minHeight="48dp" />
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:background="@drawable/panel_background" android:orientation="vertical" android:id="@+id/panelManualConnection" android:visibility="gone">
       <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/manual_title" android:textColor="@color/controller_text" android:textSize="18sp" android:textStyle="bold" />
+      <TextView android:id="@+id/textPairingHint" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="@string/pair_manual" android:textColor="@color/controller_text" android:textSize="15sp" />
       <EditText android:id="@+id/editHost" android:layout_width="match_parent" android:layout_height="50dp" android:autofillHints="" android:hint="@string/ip_address" android:inputType="text|textNoSuggestions" android:maxLines="1" />
       <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
         <EditText android:id="@+id/editPairPort" android:layout_width="0dp" android:layout_height="50dp" android:layout_weight="1" android:autofillHints="" android:hint="@string/pair_port" android:inputType="number" android:maxLines="1" />

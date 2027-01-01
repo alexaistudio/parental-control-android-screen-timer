@@ -21,7 +21,9 @@ final class DeviceEndpoint {
         if (!host.equals(other.host)) {
             throw new IllegalArgumentException("Cannot merge different hosts");
         }
-        String mergedName = name.equals(host) ? other.name : name;
+        // Prefer a stable connection advertisement over a temporary pairing name.
+        String mergedName = name.equals(host) || (other.canConnect() && !other.name.equals(host))
+                ? other.name : name;
         int mergedPairing = other.pairingPort > 0 ? other.pairingPort : pairingPort;
         // A late legacy probe must not replace the advertised Wireless debugging port.
         int mergedConnection = other.connectionPort > 0
@@ -31,10 +33,24 @@ final class DeviceEndpoint {
     }
 
     boolean canPair() {
-        return pairingPort > 0;
+        return pairingPort > 0 && pairingPort <= 65535;
     }
 
     boolean canConnect() {
-        return connectionPort > 0;
+        return connectionPort > 0 && connectionPort <= 65535 && connectionPort != pairingPort;
+    }
+
+    boolean needsPairingFirst() {
+        return canPair() && !canConnect();
+    }
+
+    boolean matchesSelection(String selectedHost, String currentHost) {
+        return host.equals(selectedHost) && host.equals(currentHost);
+    }
+
+    String identityKey() {
+        // Never associate a cached type with a potentially reassigned address or a pairing code.
+        return canConnect() && !name.equals(host) && name.startsWith("Android ")
+                && name.length() >= 16 && name.length() <= 128 ? name : null;
     }
 }

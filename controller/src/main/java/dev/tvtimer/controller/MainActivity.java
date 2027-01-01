@@ -19,14 +19,18 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
-import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class MainActivity extends Activity {
     private final DeviceRegistry devices = new DeviceRegistry();
+    private final ExecutorService legacyWorker = Executors.newSingleThreadExecutor();
+    private Future<?> legacyTask;
+    private TextView pairingHint;
+    private int detectedPairPort;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private final AtomicBoolean remoteBusy = new AtomicBoolean(false);
@@ -51,6 +55,8 @@ public final class MainActivity extends Activity {
     private boolean scanActive;
     private boolean resumed;
     private String connectedLabel;
+    private String connectedDeviceId;
+    private String requestedId;
     private LinearLayout deviceList;
     private EditText hostField;
     private EditText pairPortField;
@@ -91,7 +97,9 @@ public final class MainActivity extends Activity {
         SystemBarInsets.apply(findViewById(R.id.rootScroll));
         adbClient = new AdbClient(this);
         bindViews();
+        devices.load(getSharedPreferences("saved_devices", MODE_PRIVATE));
         bindActions();
+        renderSavedDevices();
         findViewById(R.id.buttonInstallation).setVisibility(View.GONE);
         ControllerLog.info("Main/UI", "Main screen created");
     }
@@ -124,6 +132,7 @@ public final class MainActivity extends Activity {
         appBonusField = findViewById(R.id.editAppBonus);
         appLimitsPanel = findViewById(R.id.panelAppLimits);
         manualPanel = findViewById(R.id.panelManualConnection);
+        pairingHint = findViewById(R.id.textPairingHint);
         appsAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1);
     }
     private void chooseApp() {
@@ -143,6 +152,19 @@ public final class MainActivity extends Activity {
     }
 
     private void bindActions() {
+        hostField.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(android.text.Editable value) {
+                if (!hostField.hasFocus()) return;
+                requestedId = null;
+                stopDiscovery();
+                pairPortField.setText("");
+                connectPortField.setText("");
+                pairCodeField.setText("");
+                pairingHint.setText(R.string.pair_manual);
+            }
+        });
         findViewById(R.id.buttonRu).setOnClickListener(view -> switchLanguage("ru"));
         findViewById(R.id.buttonEn).setOnClickListener(view -> switchLanguage("en"));
         findViewById(R.id.buttonInstructions).setOnClickListener(view -> showWifiInstructions());
@@ -153,8 +175,12 @@ public final class MainActivity extends Activity {
             startActivity(new Intent(this, DiagnosticsActivity.class));
         });
         scanButton.setOnClickListener(view -> {
-            ControllerLog.info("UserAction", "SCAN BUTTON pressed transport=wifi");
-            startScan();
+            if (scanActive) {
+                stopDiscovery();
+                setStatus(R.string.search_stopped);
+            } else {
+                startScan();
+            }
         });
         pairButton.setOnClickListener(view -> {
             ControllerLog.info("UserAction", "PAIR BUTTON pressed target="
@@ -174,8 +200,19 @@ public final class MainActivity extends Activity {
         findViewById(R.id.buttonRemoteRefresh).setOnClickListener(view -> refreshRemoteState(true));
         findViewById(R.id.buttonRemoteAdd).setOnClickListener(view -> adjustRemoteTime(true));
         findViewById(R.id.buttonRemoteSubtract).setOnClickListener(view -> adjustRemoteTime(false));
-        findViewById(R.id.buttonAdvancedConnection).setOnClickListener(view ->
-                manualPanel.setVisibility(manualPanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        findViewById(R.id.buttonAdvancedConnection).setOnClickListener(view -> {
+            if (busy.get()) return;
+            stopDiscovery();
+            if (manualPanel.getVisibility() == View.VISIBLE) {
+                pairCodeField.setText("");
+                manualPanel.setVisibility(View.GONE);
+            } else {
+                pairingHint.setText(R.string.pair_manual);
+                manualPanel.setVisibility(View.VISIBLE);
+                hostField.requestFocus();
+            }
+        });
+        findViewById(R.id.buttonCheckTimer).setOnClickListener(view -> checkTimer());
         findViewById(R.id.buttonGlobal).setOnClickListener(view -> {
             appLimitsPanel.setVisibility(View.GONE);
             findViewById(R.id.panelGlobal).setVisibility(View.VISIBLE);
@@ -183,6 +220,8 @@ public final class MainActivity extends Activity {
         findViewById(R.id.buttonApps).setOnClickListener(view -> chooseApp());
         findViewById(R.id.buttonChooseApp).setOnClickListener(view -> chooseApp());
         findViewById(R.id.buttonChangeTv).setOnClickListener(view -> startScan());
+        findViewById(R.id.buttonName).setOnClickListener(view ->
+                editSavedDevice(devices.byId(connectedDeviceId)));
         findViewById(R.id.buttonHelp).setOnClickListener(view -> showHelp());
         findViewById(R.id.buttonChangePin).setOnClickListener(view -> showChangePin());
         findViewById(R.id.buttonInstallation).setOnClickListener(view -> togglePanel(R.id.panelInstallation));
@@ -312,195 +351,485 @@ public final class MainActivity extends Activity {
     }
 
     private void startScan() {
-        if (!beginOperation()) {
-            return;
-        }
-        ControllerLog.info("Discovery/UI", "Network discovery requested by user");
+        if (busy.get()) return;
+        stopDiscovery();
         setRemoteConnected(false);
-        installButton.setEnabled(false);
+        requestedId = null;
         devices.clear();
+        renderSavedDevices();
         deviceList.removeAllViews();
-        scanProgress.setVisibility(View.VISIBLE);
+        manualPanel.setVisibility(View.GONE);
+        pairingHint.setText(R.string.pair_manual);
+        hostField.setText("");
+        pairPortField.setText("");
+        connectPortField.setText("");
         setStatus(R.string.status_scanning);
+        discover(null, false);
+        final int generation = scanGeneration;
+        worker.execute(adbClient::disconnect);
+        legacyTask = legacyWorker.submit(() -> LegacyAdbScanner.scan(endpoint -> postUi(() -> {
+            if (scanActive && generation == scanGeneration) addDevice(endpoint);
+        })));
+    }
 
-        if (discovery != null) {
-            discovery.stop();
-        }
+    private void stopDiscovery() {
+        scanActive = false;
+        scanGeneration++;
+        if (legacyTask != null) legacyTask.cancel(true);
+        legacyTask = null;
+        if (discovery != null) discovery.stop();
+        discovery = null;
+        scanProgress.setVisibility(View.GONE);
+        scanButton.setText(R.string.scan);
+    }
+
+    /** A null target browses all devices. A selected host accepts only its own service updates. */
+    private void discover(String target, boolean paired) {
+        discover(target, paired, null);
+    }
+
+    private void discover(String target, boolean paired, DeviceRegistry.Saved retry) {
         final int generation = ++scanGeneration;
         scanActive = true;
+        scanProgress.setVisibility(View.VISIBLE);
+        scanButton.setText(R.string.stop_search);
         discovery = new AdbDiscovery(this, new AdbDiscovery.Listener() {
             @Override
             public void onEndpoint(DeviceEndpoint endpoint) {
                 if (destroyed || !scanActive || generation != scanGeneration) return;
-                ControllerLog.result("Discovery/Found",
-                        "FOUND target=" + endpoint.host
-                                + " pairingPort=" + endpoint.pairingPort
-                                + " connectionPort=" + endpoint.connectionPort
-                                + " name=" + endpoint.name);
-                ControllerLog.info("Discovery/UI", "Endpoint displayed host=" + endpoint.host
-                        + " pairingPort=" + endpoint.pairingPort
-                        + " connectionPort=" + endpoint.connectionPort
-                        + " name=" + endpoint.name);
+                if (target == null) {
+                    addDevice(endpoint);
+                    if (retry != null && retry.id.equals(requestedId)
+                            && retry.isNewLocation(endpoint, adbClient.serviceKey(endpoint))) {
+                        selectDevice(endpoint, retry.id);
+                    }
+                    return;
+                }
+                if (!endpoint.matchesSelection(target, hostField.getText().toString().trim())) return;
                 devices.upsert(endpoint);
-                renderDevices();
+                if (endpoint.canConnect() && endpoint.connectionPort != parsePort(pairPortField, -1)) {
+                    if (paired && connectPortField.length() == 0) {
+                        connectTo(target, endpoint.connectionPort);
+                        return;
+                    }
+                    if (!paired && connectPortField.length() == 0 && !connectPortField.hasFocus())
+                        connectPortField.setText(String.valueOf(endpoint.connectionPort));
+                }
+                if (!paired && endpoint.canPair() && endpoint.pairingPort != parsePort(connectPortField, -1)
+                        && (pairPortField.length() == 0 || parsePort(pairPortField, -1) == detectedPairPort)) {
+                    detectedPairPort = endpoint.pairingPort;
+                    pairPortField.setText(String.valueOf(detectedPairPort));
+                    pairingHint.setText(R.string.pair_enter_code);
+                    if (pairPortField.hasFocus()) pairCodeField.requestFocus();
+                }
             }
 
             @Override
             public void onFinished() {
-                if (!destroyed && scanActive && generation == scanGeneration) finishScan();
+                if (destroyed || !scanActive || generation != scanGeneration) return;
+                stopDiscovery();
+                if (target == null) {
+                    int count = devices.snapshot().size();
+                    if (count == 0) {
+                        ControllerLog.result("Discovery/Result", "No device advertised during discovery");
+                        setStatus(R.string.status_none);
+                        pairingHint.setText(R.string.pair_manual);
+                        manualPanel.setVisibility(View.VISIBLE);
+                    } else {
+                        setStatus(getString(R.string.status_found, count));
+                    }
+                } else if (paired) {
+                    pairingHint.setText(R.string.enter_connection_port);
+                } else if (pairPortField.length() == 0) {
+                    pairingHint.setText(R.string.pair_manual);
+                }
             }
         });
-        discovery.start(10_000);
-
-        worker.execute(() -> {
-            adbClient.disconnect();
-            LegacyAdbScanner.scan(endpoint -> postUi(() -> {
-                if (!scanActive || generation != scanGeneration) return;
-                devices.upsert(endpoint);
-                renderDevices();
-            }));
-        });
+        discovery.start(target != null && !paired ? 60_000L : 30_000L);
     }
 
-    private void finishScan() {
-        scanActive = false;
-        scanProgress.setVisibility(View.GONE);
-        busy.set(false);
-        setControlsEnabled(true);
-        List<DeviceEndpoint> snapshot = devices.snapshot();
-        if (snapshot.isEmpty()) {
-            ControllerLog.result("Discovery/Result",
-                    "NO DEVICE FOUND: no ADB endpoint was discovered; wait for scan completion, "
-                            + "enable Wireless debugging, or enter the target IP and its separate "
-                            + "pairing/connection ports manually");
-            ControllerLog.warning("Discovery/Diagnosis",
-                    "No NSD endpoint and no open legacy TCP/5555 endpoint. The target is not "
-                            + "advertising wireless/network ADB, the devices are on different or "
-                            + "isolated networks, or mDNS/multicast is blocked. Use the separate "
-                            + "pairing and connection ports shown by Wireless debugging.", null);
-            ControllerLog.info("Discovery/UI", "Scan finished; no endpoints found");
-            setStatus(R.string.status_none);
-        } else {
-            ControllerLog.info("Discovery/UI", "Scan finished; endpoints=" + snapshot.size());
-            setStatus(getString(R.string.status_found, snapshot.size()));
+    private void addDevice(DeviceEndpoint endpoint) {
+        DeviceEndpoint previous = devices.find(endpoint.host);
+        DeviceEndpoint merged = devices.upsert(endpoint);
+        if (previous != null && previous.connectionPort == merged.connectionPort
+                && previous.pairingPort == merged.pairingPort && previous.name.equals(merged.name)) return;
+        ControllerLog.result("Discovery/Found", "FOUND target=" + merged.host
+                + " pairingPort=" + merged.pairingPort + " connectionPort=" + merged.connectionPort);
+        renderDevices();
+        renderSavedDevices();
+        setStatus(getString(R.string.status_found, devices.snapshot().size()));
+    }
+
+    private int kindName(AdbClient.DeviceKind kind) {
+        switch (kind) {
+            case TV: return R.string.kind_tv;
+            case TABLET: return R.string.kind_tablet;
+            case PHONE: return R.string.kind_phone;
+            default: return R.string.kind_unknown;
         }
     }
 
+    private void renderSavedDevices() {
+        LinearLayout rows = findViewById(R.id.savedList);
+        rows.removeAllViews();
+        for (DeviceRegistry.Saved saved : devices.saved()) {
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            DeviceEndpoint current = currentEndpoint(saved);
+            String address = current == null ? saved.host + ":" + saved.port
+                    : current.host + ":" + current.connectionPort;
+            Button open = new Button(this);
+            open.setAllCaps(false);
+            open.setText(getString(R.string.saved_row, saved.alias, getString(kindName(saved.kind)), address));
+            open.setMinHeight(dp(56));
+            open.setOnClickListener(v -> {
+                if (busy.get()) return;
+                DeviceEndpoint live = currentEndpoint(saved);
+                DeviceEndpoint target = live != null ? live :
+                        new DeviceEndpoint(saved.host, saved.host, -1, saved.port);
+                selectDevice(target, saved.id);
+            });
+            row.addView(open, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+            Button edit = new Button(this);
+            edit.setText(R.string.edit_name);
+            edit.setAllCaps(false);
+            edit.setMinHeight(dp(48));
+            edit.setContentDescription(getString(R.string.edit_device, saved.alias));
+            edit.setOnClickListener(v -> editSavedDevice(saved));
+            row.addView(edit);
+            rows.addView(row);
+        }
+        findViewById(R.id.panelSaved).setVisibility(connectedLabel == null && rows.getChildCount() > 0
+                ? View.VISIBLE : View.GONE);
+    }
+
+    private DeviceEndpoint currentEndpoint(DeviceRegistry.Saved saved) {
+        if (saved.service == null || saved.service.isEmpty()) return null;
+        for (DeviceEndpoint endpoint : devices.snapshot()) {
+            if (endpoint.canConnect() && saved.service.equals(adbClient.serviceKey(endpoint))) return endpoint;
+        }
+        return null;
+    }
+
+    private void editSavedDevice(DeviceRegistry.Saved saved) {
+        if (saved == null || busy.get()) return;
+        EditText name = new EditText(this);
+        name.setSingleLine(true);
+        name.setSaveEnabled(false);
+        name.setFilters(new InputFilter[] { new InputFilter.LengthFilter(40) });
+        name.setHint(R.string.name_example);
+        if (!saved.alias.equals(saved.model)) name.setText(saved.alias);
+        name.selectAll();
+        LinearLayout fields = new LinearLayout(this);
+        fields.setPadding(dp(22), dp(6), dp(22), 0);
+        fields.addView(name, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.device_name)
+                .setMessage(getString(R.string.device_label, getString(kindName(saved.kind)),
+                        saved.model, saved.host, saved.port))
+                .setView(fields).setNegativeButton(R.string.cancel, null)
+                .setNeutralButton(R.string.forget_device, (ignored, which) -> confirmForget(saved))
+                .setPositiveButton(R.string.save, null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(view -> {
+                    DeviceRegistry.Saved updated;
+                    try {
+                        updated = devices.rename(saved.id, name.getText().toString());
+                    } catch (IllegalArgumentException invalid) {
+                        name.setError(getString(R.string.name_invalid));
+                        return;
+                    }
+                    if (updated != null && saved.id.equals(connectedDeviceId)) updateLabel(updated);
+                    renderSavedDevices();
+                    renderDevices();
+                    dialog.dismiss();
+                }));
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        name.requestFocus();
+        dialog.show();
+    }
+
+    private void confirmForget(DeviceRegistry.Saved saved) {
+        new AlertDialog.Builder(this).setTitle(getString(R.string.forget_title, saved.alias))
+                .setMessage(R.string.forget_note).setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.forget_device, (dialog, which) -> {
+                    devices.forget(saved.id);
+                    if (saved.id.equals(requestedId)) requestedId = null;
+                    if (saved.id.equals(connectedDeviceId)) {
+                        setRemoteConnected(false);
+                        worker.execute(adbClient::disconnect);
+                        setStatus(R.string.status_ready);
+                    }
+                    renderSavedDevices();
+                    renderDevices();
+                }).show();
+    }
+
+    private void updateLabel(DeviceRegistry.Saved saved) {
+        String model = saved.alias.equals(saved.model) ? saved.model : saved.alias + " · " + saved.model;
+        connectedLabel = getString(R.string.device_label, getString(kindName(saved.kind)),
+                model, saved.host, saved.port);
+        ((TextView) findViewById(R.id.textConnection)).setText(getString(R.string.status_connected, connectedLabel));
+    }
+
+    private void acceptDevice(String id, String label, AdbClient.DeviceKind kind, String host, int port) {
+        endOperation();
+        DeviceEndpoint endpoint = devices.find(host);
+        String service = endpoint != null && endpoint.connectionPort == port
+                ? adbClient.serviceKey(endpoint) : null;
+        connectedDeviceId = requestedId = id;
+        updateLabel(devices.remember(id, label, kind, host, port, service));
+        setRemoteConnected(true);
+        checkTimer();
+    }
+
+    private void cancelUnverifiedConnection() {
+        endOperation();
+        worker.execute(adbClient::disconnect);
+        setRemoteConnected(false);
+        setStatus(R.string.verify_target);
+    }
+
+    private void deviceMismatch() {
+        endOperation();
+        worker.execute(adbClient::disconnect);
+        setRemoteConnected(false);
+        requestedId = null;
+        setStatus(R.string.device_mismatch);
+        new AlertDialog.Builder(this).setMessage(R.string.device_mismatch)
+                .setPositiveButton(R.string.scan, (dialog, which) -> startScan())
+                .setNegativeButton(R.string.cancel, null).show();
+    }
+
+    private String deviceDescription(DeviceEndpoint endpoint) {
+        DeviceRegistry.Saved saved = devices.byService(adbClient.serviceKey(endpoint));
+        if (saved == null) return getString(R.string.kind_pending);
+        return saved.alias + " · " + getString(kindName(saved.kind));
+    }
+
     private void renderDevices() {
-        List<DeviceEndpoint> snapshot = devices.snapshot();
         deviceList.removeAllViews();
-        for (DeviceEndpoint endpoint : snapshot) {
+        for (DeviceEndpoint endpoint : devices.snapshot()) {
             Button button = new Button(this);
             String ports = endpoint.host;
-            if (endpoint.connectionPort > 0) {
-                ports += ":" + endpoint.connectionPort;
-            }
-            if (endpoint.pairingPort > 0) {
-                ports += " · pair " + endpoint.pairingPort;
-            }
-            button.setText(getString(R.string.found_device, endpoint.name, ports));
+            if (endpoint.canConnect()) ports += ":" + endpoint.connectionPort;
+            String action = getString(endpoint.needsPairingFirst() ? R.string.pair : R.string.connect);
+            button.setText(getString(R.string.found_device, deviceDescription(endpoint),
+                    endpoint.name.equals(endpoint.host) ? ports : endpoint.name + "\n" + ports, action));
             button.setAllCaps(false);
             button.setMinHeight(dp(58));
-            button.setOnClickListener(view -> selectDevice(endpoint));
+            button.setOnClickListener(view -> {
+                DeviceRegistry.Saved known = devices.byService(adbClient.serviceKey(endpoint));
+                selectDevice(endpoint, known == null ? null : known.id);
+            });
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             params.topMargin = dp(6);
             deviceList.addView(button, params);
         }
     }
 
-    private void selectDevice(DeviceEndpoint endpoint) {
-        ControllerLog.info("Discovery/UI", "Endpoint selected host=" + endpoint.host
-                + " pairingPort=" + endpoint.pairingPort
-                + " connectionPort=" + endpoint.connectionPort);
-        if (discovery != null) {
-            discovery.stop();
-        }
-        scanActive = false;
-        scanGeneration++;
+    private void selectDevice(DeviceEndpoint endpoint, String savedId) {
+        if (busy.get()) return;
+        stopDiscovery();
         hostField.setText(endpoint.host);
-        pairPortField.setText(endpoint.pairingPort > 0
-                ? String.valueOf(endpoint.pairingPort) : "");
-        connectPortField.setText(endpoint.connectionPort > 0
-                ? String.valueOf(endpoint.connectionPort) : "");
-        setStatus(getString(R.string.status_selected, endpoint.name));
-        busy.set(false);
-        setControlsEnabled(true);
-        if (endpoint.canConnect()) {
-            connect();
-        } else if (endpoint.canPair()) {
-            manualPanel.setVisibility(View.VISIBLE);
-            pairCodeField.requestFocus();
+        requestedId = savedId;
+        pairCodeField.setText("");
+        pairPortField.setText(endpoint.canPair() ? String.valueOf(endpoint.pairingPort) : "");
+        connectPortField.setText(endpoint.canConnect() ? String.valueOf(endpoint.connectionPort) : "");
+        if (endpoint.needsPairingFirst()) {
+            guidePairing(endpoint.host, endpoint.pairingPort);
+        } else if (endpoint.canConnect()) {
+            connectTo(endpoint.host, endpoint.connectionPort);
         }
+    }
+
+    private void guidePairing(String host, int port) {
+        stopDiscovery();
+        detectedPairPort = port;
+        pairPortField.setText(port > 0 ? String.valueOf(port) : "");
+        pairCodeField.setText("");
+        manualPanel.setVisibility(View.VISIBLE);
+        pairingHint.setText(port > 0 ? R.string.pair_enter_code : R.string.pair_instructions);
+        setStatus(getString(R.string.pair_required, host));
+        discover(host, false);
+        (port > 0 ? pairCodeField : pairPortField).requestFocus();
+        manualPanel.post(() -> manualPanel.requestRectangleOnScreen(
+                new android.graphics.Rect(0, 0, manualPanel.getWidth(), manualPanel.getHeight())));
     }
 
     private void pair() {
         String host = hostField.getText().toString().trim();
         int port = parsePort(pairPortField, -1);
         String code = pairCodeField.getText().toString().trim();
-        if (host.isBlank() || port <= 0 || !code.matches("\\d{6}")) {
-            ControllerLog.warning("Pair/UI", "Validation rejected host=" + host
-                    + " pairingPort=" + port + " pairingCode=<redacted>", null);
+        int connection = parsePort(connectPortField, -1);
+        if (host.isBlank() || port <= 0 || !code.matches("[0-9]{6}")) {
             setStatus(R.string.invalid_pair);
             return;
         }
-        if (!beginOperation()) {
+        if (port == connection) {
+            setStatus(R.string.separate_ports);
             return;
         }
+        if (connectPortField.length() > 0 && connection <= 0) {
+            setStatus(R.string.invalid_port);
+            return;
+        }
+        if (!beginOperation()) return;
+        stopDiscovery();
+        pairCodeField.setText("");
         setStatus(getString(R.string.status_pairing, host));
         worker.execute(() -> {
             try {
                 adbClient.pair(host, port, code);
                 postUi(() -> {
-                    pairCodeField.setText("");
                     endOperation();
-                    setStatus(R.string.paired_rescan);
-                    startScan();
+                    pairPortField.setText("");
+                    if (connection > 0) {
+                        connectTo(host, connection, true);
+                    } else {
+                        findPairedDevice(host);
+                    }
                 });
             } catch (Exception exception) {
-                postUi(() -> showError(exception));
+                postUi(() -> {
+                    endOperation();
+                    guidePairing(host, -1);
+                    setStatus(R.string.pair_failed);
+                });
             }
         });
     }
 
+    private void findPairedDevice(String host) {
+        connectPortField.setText("");
+        manualPanel.setVisibility(View.VISIBLE);
+        pairingHint.setText(R.string.paired_rescan);
+        setStatus(R.string.paired_rescan);
+        discover(host, true);
+    }
+
     private void connect() {
         String host = hostField.getText().toString().trim();
-        int port = parsePort(connectPortField, 5555);
+        int port = parsePort(connectPortField, -1);
         if (host.isBlank()) {
-            ControllerLog.warning("Connect/UI", "Validation rejected an empty host", null);
             setStatus(R.string.invalid_host);
             return;
         }
         if (port <= 0) {
-            ControllerLog.warning("Connect/UI", "Validation rejected connectionPort=" + port, null);
             setStatus(R.string.invalid_port);
+            return;
+        }
+        if (port == parsePort(pairPortField, -1)) {
+            setStatus(R.string.separate_ports);
             return;
         }
         connectTo(host, port);
     }
 
     private void connectTo(String host, int port) {
-        if (!beginOperation()) {
-            return;
-        }
+        connectTo(host, port, false);
+    }
+
+    private void connectTo(String host, int port, boolean justPaired) {
+        if (!beginOperation()) return;
+        stopDiscovery();
         setRemoteConnected(false);
         connectPortField.setText(String.valueOf(port));
         setStatus(getString(R.string.status_connecting, host, port));
+        final String expected = requestedId;
         worker.execute(() -> {
             try {
                 String label = adbClient.connect(host, port);
+                AdbClient.DeviceKind kind = adbClient.deviceKind();
+                String id = adbClient.connectedId();
+                boolean verified = adbClient.hasVerifiedIdentity();
                 postUi(() -> {
-                    endOperation();
-                    installButton.setEnabled(true);
-                    connectedLabel = label;
-                    setStatus(getString(R.string.status_connected, label));
-                    setRemoteConnected(true);
+                    if (expected != null && !expected.equals(id)) {
+                        deviceMismatch();
+                    } else if (!verified && (expected != null || devices.byId(id) != null)) {
+                        new AlertDialog.Builder(this).setTitle(R.string.verify_target)
+                                .setMessage(getString(R.string.confirm_target, label, host, port))
+                                .setPositiveButton(R.string.connect, (dialog, which) ->
+                                        acceptDevice(id, label, kind, host, port))
+                                .setNegativeButton(R.string.cancel, (dialog, which) -> cancelUnverifiedConnection())
+                                .setOnCancelListener(dialog -> cancelUnverifiedConnection()).show();
+                    } else {
+                        acceptDevice(id, label, kind, host, port);
+                    }
                 });
             } catch (Exception exception) {
-                postUi(() -> showError(exception));
+                postUi(() -> {
+                    DeviceRegistry.Saved saved = devices.byId(expected);
+                    if (AdbClient.isPairingRequired(exception)) {
+                        endOperation();
+                        guidePairing(host, -1);
+                    } else if (justPaired) {
+                        endOperation();
+                        findPairedDevice(host);
+                    } else if (saved != null && saved.service != null && saved.hasAddress(host, port)) {
+                        // Only retry a changed address for this same service. Recheck ID on connect.
+                        endOperation();
+                        setStatus(R.string.saved_search);
+                        discover(null, false, saved);
+                    } else {
+                        showError(exception);
+                        manualPanel.setVisibility(View.VISIBLE);
+                        pairingHint.setText(R.string.connect_retry);
+                        if (exception instanceof java.io.IOException) setStatus(R.string.connect_retry);
+                    }
+                });
             }
         });
+    }
+
+    private void checkTimer() {
+        if (connectedLabel == null || !beginOperation()) return;
+        setStatus(R.string.timer_checking);
+        worker.execute(() -> {
+            try {
+                if (!adbClient.isTimerInstalled()) {
+                    postUi(() -> showSetup(R.string.timer_absent, true));
+                    return;
+                }
+                AdbClient.TimerState state = adbClient.readTimerState();
+                postUi(() -> {
+                    endOperation();
+                    findViewById(R.id.panelSetup).setVisibility(View.GONE);
+                    findViewById(R.id.panelInstallation).setVisibility(View.GONE);
+                    remotePanel.setVisibility(View.VISIBLE);
+                    setStatus(R.string.timer_ready);
+                    renderRemoteState(state, true);
+                    remoteRefreshHandler.removeCallbacks(remoteRefresh);
+                    if (resumed) remoteRefreshHandler.postDelayed(remoteRefresh, 5_000L);
+                });
+            } catch (AdbClient.TimerUnavailableException unavailable) {
+                postUi(() -> showSetup(unavailable.needsInstall
+                        ? R.string.timer_update : R.string.timer_setup, unavailable.needsInstall));
+            } catch (Exception exception) {
+                postUi(() -> {
+                    if (AdbClient.isPairingRequired(exception)) {
+                        endOperation();
+                        setRemoteConnected(false);
+                        guidePairing(hostField.getText().toString().trim(), -1);
+                    } else {
+                        ControllerLog.error("Remote/UI", "Timer status check failed", exception);
+                        showSetup(R.string.timer_check_failed, false);
+                    }
+                });
+            }
+        });
+    }
+
+    private void showSetup(int message, boolean install) {
+        endOperation();
+        remoteRefreshHandler.removeCallbacks(remoteRefresh);
+        remotePanel.setVisibility(View.GONE);
+        pendingAdjustDelta.set(0);
+        findViewById(R.id.panelSetup).setVisibility(View.VISIBLE);
+        ((TextView) findViewById(R.id.textSetup)).setText(message);
+        findViewById(R.id.panelInstallation).setVisibility(install ? View.VISIBLE : View.GONE);
+        setStatus(message);
     }
 
     private void confirmInstall() {
@@ -597,11 +926,13 @@ public final class MainActivity extends Activity {
                     ? R.string.debug_off_note
                     : R.string.debug_manual_note));
         }
-        setStatus(getString(R.string.status_complete, notes.toString()));
-        installButton.setEnabled(!result.debuggingDisabled);
         if (result.debuggingDisabled) {
             setRemoteConnected(false);
+        } else if (remotePanel.getVisibility() != View.VISIBLE) {
+            showSetup(R.string.timer_setup, false);
+            findViewById(R.id.rootScroll).scrollTo(0, 0);
         }
+        setStatus(getString(R.string.status_complete, notes.toString()));
     }
 
     private void setRemoteConnected(boolean connected) {
@@ -609,16 +940,24 @@ public final class MainActivity extends Activity {
         remoteGeneration++;
         pendingAdjustDelta.set(0);
         remoteBusy.set(false);
-        remotePanel.setVisibility(connected ? View.VISIBLE : View.GONE);
+        remotePanel.setVisibility(View.GONE);
+        findViewById(R.id.panelSetup).setVisibility(View.GONE);
         ((TextView) findViewById(R.id.textConnection)).setText(connected
                 ? getString(R.string.status_connected, connectedLabel) : getString(R.string.connection_inactive));
         findViewById(R.id.buttonAdvancedConnection).setVisibility(connected ? View.GONE : View.VISIBLE);
         findViewById(R.id.buttonInstallation).setVisibility(connected ? View.VISIBLE : View.GONE);
+        findViewById(R.id.panelDeviceActions).setVisibility(connected ? View.VISIBLE : View.GONE);
+        findViewById(R.id.panelSaved).setVisibility(!connected && !devices.saved().isEmpty()
+                ? View.VISIBLE : View.GONE);
         findViewById(R.id.panelInstallation).setVisibility(View.GONE);
         findViewById(R.id.panelDiscovery).setVisibility(connected ? View.GONE : View.VISIBLE);
-        if (connected) manualPanel.setVisibility(View.GONE);
-        else {
+        installButton.setEnabled(connected && !busy.get());
+        if (connected) {
+            manualPanel.setVisibility(View.GONE);
+            findViewById(R.id.rootScroll).scrollTo(0, 0);
+        } else {
             connectedLabel = null;
+            connectedDeviceId = null;
             remoteCommentField.setText("");
             globalLimitField.setText("");
             pairCodeField.setText("");
@@ -627,12 +966,6 @@ public final class MainActivity extends Activity {
             appsAdapter.clear();
             appLimitsPanel.setVisibility(View.GONE);
             findViewById(R.id.panelGlobal).setVisibility(View.VISIBLE);
-        }
-        if (connected) {
-            remoteRemainingView.setText(R.string.remote_not_refreshed);
-            remoteDetailsView.setText("");
-            refreshRemoteState(false);
-            if (resumed) remoteRefreshHandler.postDelayed(remoteRefresh, 5_000L);
         }
     }
 
@@ -801,6 +1134,20 @@ public final class MainActivity extends Activity {
     }
 
     private void showRemoteError(Exception exception) {
+        if (exception instanceof AdbClient.DifferentDeviceException) {
+            deviceMismatch();
+            return;
+        }
+        if (exception instanceof AdbClient.TimerUnavailableException) {
+            boolean install = ((AdbClient.TimerUnavailableException) exception).needsInstall;
+            showSetup(install ? R.string.timer_update : R.string.timer_setup, install);
+            return;
+        }
+        if (AdbClient.isPairingRequired(exception)) {
+            setRemoteConnected(false);
+            guidePairing(hostField.getText().toString().trim(), -1);
+            return;
+        }
         ((TextView) findViewById(R.id.textConnection)).setText(R.string.connection_unknown);
         ControllerLog.error("Remote/UI", "Remote control request failed", exception);
         String message = exception.getMessage();
@@ -834,7 +1181,17 @@ public final class MainActivity extends Activity {
         scanButton.setEnabled(enabled);
         pairButton.setEnabled(enabled);
         connectButton.setEnabled(enabled);
-        installButton.setEnabled(enabled);
+        installButton.setEnabled(enabled && connectedLabel != null);
+        findViewById(R.id.buttonCheckTimer).setEnabled(enabled);
+        findViewById(R.id.buttonChangeTv).setEnabled(enabled);
+        findViewById(R.id.buttonName).setEnabled(enabled);
+        for (int i = 0; i < deviceList.getChildCount(); i++) {
+            deviceList.getChildAt(i).setEnabled(enabled);
+        }
+        hostField.setEnabled(enabled);
+        pairPortField.setEnabled(enabled);
+        connectPortField.setEnabled(enabled);
+        pairCodeField.setEnabled(enabled);
     }
 
     private void showError(Exception exception) {
@@ -888,11 +1245,8 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         ControllerLog.info("Main/UI", "Main screen destroyed");
         destroyed = true;
-        if (discovery != null) {
-            discovery.stop();
-        }
-        scanActive = false;
-        scanGeneration++;
+        stopDiscovery();
+        legacyWorker.shutdownNow();
         pendingAdjustDelta.set(0);
         remoteRefreshHandler.removeCallbacksAndMessages(null);
         worker.shutdownNow();

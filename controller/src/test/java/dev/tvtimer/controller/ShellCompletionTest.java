@@ -67,4 +67,80 @@ public class ShellCompletionTest {
                 .contains("secret"));
         assertEquals("getprop test", AdbClient.shellCommandForLog("getprop test", false));
     }
+    @Test public void classifiesOnlySupportedDeviceEvidence() {
+        assertEquals(AdbClient.DeviceKind.TV, AdbClient.classifyDevice(
+                "default\nfeature:android.software.leanback\nPhysical size: 1920x1080\nPhysical density: 160"));
+        assertEquals(AdbClient.DeviceKind.TV, AdbClient.classifyDevice("tablet,tv"));
+        assertEquals(AdbClient.DeviceKind.TABLET, AdbClient.classifyDevice(
+                "default\nPhysical size: 1600x2560\nPhysical density: 320"));
+        assertEquals(AdbClient.DeviceKind.UNKNOWN, AdbClient.classifyDevice(
+                "default\nPhysical size: 1080x2400\nPhysical density: 420"));
+        assertEquals(AdbClient.DeviceKind.PHONE, AdbClient.classifyDevice(
+                "default\nfeature:android.hardware.telephony\nPhysical size: 1080x2400\nPhysical density: 420"));
+        assertEquals(AdbClient.DeviceKind.UNKNOWN, AdbClient.classifyDevice(
+                "feature:android.hardware.type.watch\nfeature:android.hardware.telephony\nPhysical size: 400x400\nPhysical density: 320"));
+        assertEquals(AdbClient.DeviceKind.UNKNOWN, AdbClient.classifyDevice(
+                "phone\nfeature:android.hardware.type.automotive\nfeature:android.hardware.telephony\nPhysical size: 1080x2400\nPhysical density: 420"));
+        assertEquals(AdbClient.DeviceKind.TV, AdbClient.classifyDevice(
+                "feature:android.hardware.type.television\nfeature:android.hardware.telephony\nPhysical size: 1080x2400\nPhysical density: 420"));
+        assertEquals(AdbClient.DeviceKind.PHONE, AdbClient.classifyDevice("phone"));
+        assertEquals(AdbClient.DeviceKind.UNKNOWN, AdbClient.classifyDevice(""));
+    }
+    @Test public void packagePathDistinguishesMissingAndUnexpectedResponses() {
+        assertTrue(AdbClient.parsePackagePath("package:/data/app/base.apk\npackage:/data/app/split.apk"));
+        assertFalse(AdbClient.parsePackagePath(""));
+        assertFalse(AdbClient.parsePackagePath("Error: package dev.tvtimer.app not found"));
+        for (String value : new String[]{null, "Error: service unavailable", "package:", "not package:/fake"}) {
+            try { AdbClient.parsePackagePath(value); fail("Unexpected response accepted"); }
+            catch (IllegalStateException expected) { }
+        }
+    }
+    @Test public void timerAvailabilityOnlyMatchesSpecificReplies() {
+        for (String response : new String[]{
+                "Error: Could not find provider: dev.tvtimer.app.parentcontrol", "Result: null",
+                "Error while accessing provider: content://dev.tvtimer.app.parentcontrol\n"
+                        + "java.lang.IllegalStateException: Could not find provider: dev.tvtimer.app.parentcontrol\n"
+                        + "    at com.android.commands.content.Content.main(Content.java:1)"}) {
+            try { AdbClient.parseTimerState(response); fail("Missing provider accepted"); }
+            catch (AdbClient.TimerUnavailableException expected) { assertTrue(expected.needsInstall); }
+        }
+        String shellOutput = AdbClient.sanitizeShellOutput("Error while accessing provider: content://dev.tvtimer.app.parentcontrol\n"
+                + "java.lang.IllegalStateException: Could not find provider: dev.tvtimer.app.parentcontrol\n"
+                + "    at com.android.commands.content.Content.main(Content.java:1)\n__AST_COMMAND_DONE__\n");
+        try { AdbClient.parseTimerState(shellOutput); fail("Missing provider accepted after sanitizing"); }
+        catch (AdbClient.TimerUnavailableException expected) { assertTrue(expected.needsInstall); }
+        try {
+            AdbClient.parseTimerState("Result: Bundle[{ok=false, error=Timer has not been configured on the TV}]");
+            fail("Unconfigured timer accepted");
+        } catch (AdbClient.TimerUnavailableException expected) { assertFalse(expected.needsInstall); }
+        try {
+            AdbClient.parseTimerState("Result: Bundle[{ok=false, error=ADB authorization is required}]");
+            fail("Rejected request accepted");
+        } catch (AdbClient.TimerUnavailableException wrong) { fail("Authorization misclassified"); }
+        catch (IllegalStateException expected) { }
+        try {
+            AdbClient.parseTimerState("Error while accessing provider: content://dev.tvtimer.app.parentcontrol\n"
+                    + "java.lang.SecurityException: Permission denied");
+            fail("Permission failure accepted");
+        } catch (AdbClient.TimerUnavailableException wrong) { fail("Permission failure misclassified"); }
+        catch (IllegalStateException expected) { }
+    }
+    @Test public void deviceKeysArePrivateToTheParentInstallation() {
+        String key = AdbClient.localKey("parent-one", "device:abcdef1234");
+        assertTrue(key.matches("[a-f0-9]{64}"));
+        assertEquals(key, AdbClient.localKey("parent-one", "device:abcdef1234"));
+        assertFalse(key.equals(AdbClient.localKey("parent-two", "device:abcdef1234")));
+        assertFalse(key.equals(AdbClient.localKey("parent-one", "device:abcdef5678")));
+        assertEquals(key, AdbClient.deviceToken("parent-one", "  ABCDEF1234\r\n"));
+        for (String invalid : new String[]{null, "null", "", "0000000000000000", "Permission denied"}) {
+            assertNull(AdbClient.deviceToken("parent-one", invalid));
+        }
+    }
+
+    @Test public void pairingDetectionFollowsWrappedLibraryExceptionOnly() {
+        Throwable pairing = new io.github.muntashirakon.adb.AdbPairingRequiredException("pairing");
+        assertTrue(AdbClient.isPairingRequired(new java.util.concurrent.ExecutionException(pairing)));
+        assertFalse(AdbClient.isPairingRequired(new IllegalStateException("pairing required")));
+        assertFalse(AdbClient.isPairingRequired(null));
+    }
 }

@@ -38,7 +38,9 @@ USB Recovery is an additional path, not a universal Android guarantee, because r
 
 ## Installation
 
-**Change the TV PIN from a phone.** Update both apps to 1.6.0, connect to the intended TV and check its address. Tap “Change TV PIN” and enter the new 4–8 digit PIN twice. The old PIN is not required. Authenticator and emergency codes still work.
+**My devices.** After connecting, the device appears in the list on your phone. Tap **Name** beside it or **Device name** on the controls screen. Enter up to 40 characters and save. Clear the name to restore the model label. **Forget** removes the entry from the remote and keeps the timer settings and ADB pairing.
+
+**Change the TV PIN from a phone.** Update both apps to 1.6.1, connect to the intended TV and check its address. Tap “Change device PIN” and enter the new 4–8 digit PIN twice. The old PIN is not required. Authenticator and emergency codes still work.
 
 Any device with authorized ADB access can change the PIN. Use a trusted network, forget unused pairings and turn debugging off when you no longer need the remote.
 
@@ -46,19 +48,19 @@ On Xiaomi, Redmi and POCO, allow autostart, set battery use to Unrestricted and 
 
 Every release contains two signed files:
 
-- `AndroidScreenTimer-1.6.0.apk` — the blocker for a TV, tablet, or phone;
-- `AndroidScreenTimer-Parent-1.6.0.apk` — the Parent Installer for an Android phone; it already embeds the first APK.
+- `AndroidScreenTimer-1.6.1.apk` — the blocker for a TV, tablet, or phone;
+- `AndroidScreenTimer-Parent-1.6.1.apk` — the Parent Installer for an Android phone; it already embeds the first APK.
 
 ### Option 1 — install from a phone
 
-1. Install `AndroidScreenTimer-Parent-1.6.0.apk` on the parent's phone. Bugjaeger, a computer, and root are not required.
+1. Install `AndroidScreenTimer-Parent-1.6.1.apk` on the parent's phone. Bugjaeger, a computer, and root are not required.
 2. Put the phone and target device on the same normal Wi‑Fi network without client isolation.
 3. On a target **TV / Google TV**, open `Settings → System` or `Device preferences → About`, then press `Build`, `Build number`, or `Android TV OS build` seven times. Go back to `Developer options`.
 4. On a target **phone / tablet**, open `Settings → About phone/tablet → Build number`, press it seven times, then open `System → Developer options`.
-5. Enable `Wireless debugging` and open `Pair device with pairing code`. Keep this dialog open: it shows the IP, a temporary **pairing port**, and six digits. Enter those values in Parent Installer and tap `Pair`. This is needed once.
-6. Close the code dialog and return to the main `Wireless debugging` screen. Its `IP address & port` line shows a different working **connection port**. Enter it and tap `Connect`.
-7. After the app says `Connected`, tap `INSTALL`. Parent Installer transfers its embedded APK, permits Restricted Settings, adds screen control without removing TalkBack, verifies the actual result, and launches Android Screen Timer.
-8. `Find over Wi-Fi / network` only helps fill the addresses automatically. If the router blocks discovery, manual IP and port entry works without scanning.
+5. Enable wireless debugging. Tap **Find devices** on the parent phone and select the intended address. A search retries automatically. The device type and model appear after connection when Android provides enough information. A previously seen service name can show its locally saved type.
+6. If pairing is required, open **Wireless debugging → Pair device with pairing code** on the target. Keep the dialog open. Check the temporary **pairing port**, enter the six digits on the parent phone and tap **Pair**. Enter the port manually if it was not detected.
+7. The remote will try to connect automatically. If needed, close the code dialog, enter the separate **connection port** from the main Wireless debugging screen and tap **Connect**. You can also enter the IP and ports manually if discovery is unavailable.
+8. For a new device, tap **Install Android Screen Timer**. Finish setup on the device and tap **Check readiness** on the parent phone. The remote shows remaining time once the timer is ready.
 9. If you selected the option to disable wireless debugging, check its status on the device. Disabling debugging disconnects the remote. Some legacy network-debugging switches must be turned off manually.
 
 Do not mix the methods: `USB debugging` does not enable Wi-Fi ADB. If Wireless debugging is absent but the firmware offers legacy `Network debugging` / `ADB over network`, enable it and use the displayed IP/port (often `5555`) only as the connection endpoint; pairing by code is normally unnecessary. If no network debugging exists, use direct installation below.
@@ -67,11 +69,11 @@ Do not mix the methods: `USB debugging` does not enable Wi-Fi ADB. If Wireless d
 
 This is a separate USB/local route. A normal phone ↔ TV cable usually cannot work because both ports act as USB hosts. Use a USB flash drive or a computer to which the target really connects as an ADB device.
 
-1. Download `AndroidScreenTimer-1.6.0.apk` from [GitHub Releases](https://github.com/alexaistudio/parental-control-android-screen-timer/releases).
+1. Download `AndroidScreenTimer-1.6.1.apk` from [GitHub Releases](https://github.com/alexaistudio/parental-control-android-screen-timer/releases).
 2. Install it from a USB drive, browser, or through ADB:
 
    ```powershell
-   adb install -r AndroidScreenTimer-1.6.0.apk
+   adb install -r AndroidScreenTimer-1.6.1.apk
    ```
 
 3. Open Android Screen Timer, select `EN`, and scan the first QR code with an authenticator app on a parent's phone.
@@ -127,6 +129,8 @@ Release signing is read from the ignored `signing/release.properties` file or th
 ## Data and permissions
 
 Settings, the TOTP secret, PIN hash, selected language, and daily counter stay in private app storage with backup and device transfer disabled. TOTP codes and QR data are never sent over the network.
+
+The remote keeps saved names, device types, models and last addresses in private storage on the parent phone. To check for address changes, it stores a locally salted hash of the Android ID when available and a hash of the advertised service name. It does not record the raw Android ID or send the list to a server.
 
 Parent Installer keeps a separate private diagnostic file of up to 512 KiB on the parent's phone. It includes local IP addresses, device details, ADB commands, and responses, but excludes the pairing code, private ADB key, and APK binary data. Nothing is uploaded automatically; copying or saving happens only after the parent explicitly requests it.
 

@@ -1,11 +1,45 @@
 package dev.tvtimer.controller;
 
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertEquals;
 
 import org.junit.Test;
 
 public final class ControllerResultMessagesTest {
+    @Test
+    public void pairingPortIsNeverUsedForControl() {
+        DeviceEndpoint codes = new DeviceEndpoint("target", "Android", 41411, 41411);
+        assertTrue(codes.canPair());
+        assertFalse(codes.canConnect());
+        assertFalse(new DeviceEndpoint("target", "Android", 65536, -1).canPair());
+        assertFalse(new DeviceEndpoint("target", "Android", -1, 65536).canConnect());
+    }
+
+    @Test
+    public void pairingDiscoveryStaysOnTheSelectedDevice() {
+        DeviceEndpoint offer = new DeviceEndpoint("a", "Android", 40400, -1);
+        assertTrue(offer.matchesSelection("a", "a"));
+        assertFalse(offer.matchesSelection("a", "b"));
+        assertFalse(offer.matchesSelection("b", "b"));
+        assertFalse(offer.canConnect());
+        assertTrue(offer.needsPairingFirst());
+        assertFalse(offer.merge(new DeviceEndpoint("a", "Android", -1, 41560)).needsPairingFirst());
+        assertEquals(null, offer.identityKey());
+    }
+
+    @Test
+    public void deviceTypeFollowsServiceNameAndNeverAnIpOrTemporaryPairingName() {
+        DeviceEndpoint raw = new DeviceEndpoint("a", "a", -1, 5555);
+        DeviceEndpoint pairing = new DeviceEndpoint("a", "Android temporary-token", 40400, -1);
+        DeviceEndpoint tls = new DeviceEndpoint("a", "Android test-unit-123", -1, 43211);
+        assertEquals(null, raw.identityKey());
+        assertEquals(null, pairing.identityKey());
+        assertEquals(tls.identityKey(), pairing.merge(tls).identityKey());
+        assertEquals(tls.identityKey(), tls.merge(pairing).identityKey());
+        assertEquals("Android test-unit-123", tls.identityKey());
+    }
+
     @Test
     public void installSuccessAlwaysContainsTargetAndPackageManagerResult() {
         String message = ControllerResultMessages.installed(

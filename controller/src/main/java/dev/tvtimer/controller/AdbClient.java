@@ -23,8 +23,19 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import io.github.muntashirakon.adb.AdbStream;
+import io.github.muntashirakon.adb.AdbPairingRequiredException;
 
 final class AdbClient {
+    enum DeviceKind { TV, TABLET, PHONE, UNKNOWN }
+
+    static final class TimerUnavailableException extends IllegalStateException {
+        final boolean needsInstall;
+
+        TimerUnavailableException(boolean needsInstall, String message) {
+            super(message);
+            this.needsInstall = needsInstall;
+        }
+    }
     static final String BLOCKER_PACKAGE = "dev.tvtimer.app";
     static final String ACCESSIBILITY_SERVICE =
             "dev.tvtimer.app/dev.tvtimer.app.LimiterAccessibilityService";
@@ -73,9 +84,60 @@ final class AdbClient {
     private final AdbConnectionManager manager;
     private String connectedHost;
     private int connectedPort = -1;
+    private String connectedId;
+    private boolean verifiedIdentity;
+    private final String localSalt;
+    private DeviceKind deviceKind = DeviceKind.UNKNOWN;
+
+    synchronized DeviceKind deviceKind() { return deviceKind; }
+    synchronized String connectedId() { return connectedId; }
+    synchronized boolean hasVerifiedIdentity() { return verifiedIdentity; }
+
+    static final class DifferentDeviceException extends IllegalStateException { }
+
+    static String localKey(String salt, String value) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((salt + "\n" + value).getBytes(StandardCharsets.UTF_8));
+            return DeviceRegistry.hex(digest);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    String serviceKey(DeviceEndpoint endpoint) {
+        String name = endpoint == null ? null : endpoint.identityKey();
+        return name == null ? null : localKey(localSalt, "service:" + name);
+    }
+
+    private String readDeviceId() throws Exception {
+        // A DHCP address can be reassigned. Never log or persist the raw Android ID.
+        return deviceToken(localSalt, runShell("settings get secure android_id", true));
+    }
+
+    static String deviceToken(String salt, String response) {
+        String value = response == null ? "" : response.trim();
+        return value.matches("(?i)[0-9a-f]{1,16}") && !value.matches("0+")
+                ? localKey(salt, "device:" + value.toLowerCase(java.util.Locale.ROOT)) : null;
+    }
+
+    static boolean isPairingRequired(Throwable error) {
+        for (int depth = 0; error != null && depth < 32; depth++, error = error.getCause()) {
+            if (error instanceof AdbPairingRequiredException) return true;
+        }
+        return false;
+    }
 
     AdbClient(Context context) {
         this.context = context.getApplicationContext();
+        android.content.SharedPreferences prefs = this.context.getSharedPreferences(
+                "controller_settings", Context.MODE_PRIVATE);
+        String salt = prefs.getString("device_salt", null);
+        if (salt == null) {
+            salt = java.util.UUID.randomUUID().toString();
+            prefs.edit().putString("device_salt", salt).apply();
+        }
+        localSalt = salt;
         manager = AdbConnectionManager.get(context);
         ControllerLog.info("ADB/Client", "Client initialized");
     }
@@ -140,11 +202,18 @@ final class AdbClient {
             String manufacturer = cleanProperty(runShell("getprop ro.product.manufacturer"));
             String model = cleanProperty(runShell("getprop ro.product.model"));
             String android = cleanProperty(runShell("getprop ro.build.version.release"));
+            deviceKind = classifyDevice(runShell("getprop ro.build.characteristics; "
+                    + "pm list features | grep -E '^feature:android\\.(software\\.leanback|"
+                    + "hardware\\.(type\\.(television|watch|automotive)|telephony))'; "
+                    + "wm size; wm density"));
             String label = (manufacturer + " " + model).trim();
             if (label.isBlank()) {
                 label = host;
             }
             String result = android.isBlank() ? label : label + " · Android " + android;
+            connectedId = readDeviceId();
+            verifiedIdentity = connectedId != null;
+            if (!verifiedIdentity) connectedId = localKey(localSalt, "address:" + host + "\n" + label);
             ControllerLog.response("ADB/Connect", requestId,
                     "connected=true device=" + result);
             ControllerLog.result("ADB/Connect",
@@ -292,6 +361,57 @@ final class AdbClient {
         }
         connectedHost = null;
         connectedPort = -1;
+        connectedId = null;
+        verifiedIdentity = false;
+        deviceKind = DeviceKind.UNKNOWN;
+    }
+
+    static DeviceKind classifyDevice(String metadata) {
+        String text = metadata == null ? "" : metadata.toLowerCase(java.util.Locale.ROOT);
+        if (text.contains("feature:android.software.leanback")
+                || text.contains("feature:android.hardware.type.television")
+                || Pattern.compile("(?m)^(?:[^\\n]*,)?(?:tv|television)(?:,.*)?$").matcher(text).find()) {
+            return DeviceKind.TV;
+        }
+        if (text.contains("feature:android.hardware.type.watch")
+                || text.contains("feature:android.hardware.type.automotive")) return DeviceKind.UNKNOWN;
+        if (Pattern.compile("(?m)^(?:[^\\n]*,)?tablet(?:,.*)?$").matcher(text).find()) {
+            return DeviceKind.TABLET;
+        }
+        if (Pattern.compile("(?m)^(?:[^\\n]*,)?phone(?:,.*)?$").matcher(text).find()) {
+            return DeviceKind.PHONE;
+        }
+        Matcher sizes = Pattern.compile("(?m)^(?:physical|override) size: (\\d+)x(\\d+)\\s*$").matcher(text);
+        int width = 0, height = 0, density = 0;
+        while (sizes.find()) {
+            try { width = Integer.parseInt(sizes.group(1)); height = Integer.parseInt(sizes.group(2)); }
+            catch (NumberFormatException ignored) { return DeviceKind.UNKNOWN; }
+        }
+        Matcher densities = Pattern.compile("(?m)^(?:physical|override) density: (\\d+)\\s*$").matcher(text);
+        while (densities.find()) {
+            try { density = Integer.parseInt(densities.group(1)); }
+            catch (NumberFormatException ignored) { return DeviceKind.UNKNOWN; }
+        }
+        if (density > 0 && width > 0 && height > 0
+                && Math.min(width, height) * 160L / density >= 600) return DeviceKind.TABLET;
+        if (density > 0 && width > 0 && height > 0
+                && Math.min(width, height) * 160L / density >= 320
+                && text.contains("feature:android.hardware.telephony")) return DeviceKind.PHONE;
+        return DeviceKind.UNKNOWN;
+    }
+
+    synchronized boolean isTimerInstalled() throws Exception {
+        if (!manager.isConnected() || connectedHost == null || connectedPort < 1)
+            throw new IllegalStateException("Connect to the target device first");
+        return parsePackagePath(runShell("pm path " + BLOCKER_PACKAGE));
+    }
+
+    static boolean parsePackagePath(String response) {
+        if (response == null) throw new IllegalStateException("Missing package manager response");
+        String value = response.trim();
+        if (value.isEmpty() || value.equals("Error: package " + BLOCKER_PACKAGE + " not found")) return false;
+        if (value.matches("package:/[^\\r\\n]+(?:\\r?\\npackage:/[^\\r\\n]+)*")) return true;
+        throw new IllegalStateException("Unexpected package manager response: " + value);
     }
 
     synchronized void changePin(String pin) throws Exception {
@@ -375,6 +495,26 @@ final class AdbClient {
             ensureControlConnection();
             response = runShell(query);
         }
+        return parseTimerState(response);
+    }
+
+    static TimerState parseTimerState(String response) {
+        String value = response == null ? "" : response.trim();
+        if (value.equals("Error: Could not find provider: " + REMOTE_URI)
+                || value.equals("Error: Could not find provider: dev.tvtimer.app.parentcontrol")
+                || value.equals("No content provider: " + REMOTE_URI)
+                || value.matches("(?s)Error while accessing provider: [^\\r\\n]*\\r?\\n"
+                + "java\\.lang\\.IllegalStateException: Could not find provider: "
+                + "(?:content://)?dev\\.tvtimer\\.app\\.parentcontrol"
+                + "(?:\\r?\\n[ \\t]*at [^\\r\\n]+)*")
+                || value.equals("Result: null")) {
+            throw new TimerUnavailableException(true, "Timer provider is unavailable");
+        }
+        if ("false".equals(bundleValue(value, "ok"))
+                && Pattern.compile("(?:^|[\\s\\[{,])error=Timer has not been configured on the TV(?=[,}\\]]|$)")
+                .matcher(value).find()) {
+            throw new TimerUnavailableException(false, "Timer has not been configured on the TV");
+        }
         return TimerState.parse(response);
     }
 
@@ -427,6 +567,7 @@ final class AdbClient {
         if (manager.isConnected()) return;
         if (connectedHost == null || connectedPort < 1)
             throw new IllegalStateException("TV is no longer available over Wi-Fi ADB");
+        if (!verifiedIdentity) throw new DifferentDeviceException();
         boolean reconnected = manager.connect(connectedHost, connectedPort);
         if (!reconnected && !manager.isConnected()) {
             Thread.sleep(500);
@@ -434,6 +575,10 @@ final class AdbClient {
         }
         if (!reconnected && !manager.isConnected())
             throw new IllegalStateException("TV is no longer available over Wi-Fi ADB");
+        if (!connectedId.equals(readDeviceId())) {
+            disconnect();
+            throw new DifferentDeviceException();
+        }
     }
 
     static String shellQuote(String value) {
@@ -742,7 +887,7 @@ final class AdbClient {
             ControllerLog.failure("ADB/Shell", requestId, "Command failed",
                     sensitive ? null : exception);
             if (sensitive) {
-                throw new IllegalStateException("PIN request failed; outcome may be unknown");
+                throw new IllegalStateException("Private ADB request failed; outcome may be unknown");
             }
             throw exception;
         }
